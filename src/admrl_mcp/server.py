@@ -100,6 +100,7 @@ How to answer naturally:
   set_fleet_dev_sessions (allow `admrl dev` sessions and cap their life),
   get_usb_policy / set_usb_policy / clear_usb_policy (fleet or device), set_fleet_image_proxy (billed) with
   get_image_proxy_usage, set_fleet_security_policy, set_fleet_custom_metrics. A 402 is a billing entitlement, not a fault.
+  get_fleet_bootloader / set_fleet_bootloader read and change a fleet's bootloader (grub, admiral-boot, none; admiral-boot moves devices off GRUB).
 - Developer sessions and HTTP proxy: get_device / list_devices(dev_session=true) show who holds a device in a developer session.\
   open_device_proxy opens a browser URL to a configured service of a device (needs the HTTP proxy enabled on the platform),\
   list_proxies shows the caller's open proxies, update_proxy changes one, close_proxy closes one. Proxies are private by default;
@@ -7664,6 +7665,220 @@ def _set_security_policy(fleet: str, asked: dict[str, bool], organization_id: st
             "after": now,
             "devices": {"total": after.get("devices_total"), "non_compliant": after.get("devices_noncompliant"), "not_reported": after.get("devices_not_reported")},
             "read_back": {"confirmed": confirmed},
+        }
+    )
+
+
+# ------------------------------------------------------- fleet bootloader ---
+
+_BOOTLOADER_KINDS = ("grub", "admiral-boot", "none")
+_BOOTLOADER_UNAVAILABLE = "The fleet bootloader setting is not available on this platform."
+_BOOTLOADER_DISABLED = "The admiral-boot setting is not enabled on this platform; nothing was changed."
+_BOOTLOADER_STAGES = (
+    ("grub", "on GRUB"),
+    ("unsupported", "unsupported"),
+    ("blocked", "blocked"),
+    ("pending", "waiting for a restart"),
+    ("hop", "on their first boot through admiral-boot"),
+    ("record", "in record mode"),
+    ("finalized", "finalized"),
+    ("failed", "failed"),
+)
+_BOOTLOADER_PREVIEW_KEYS = ("total", "will_move", "will_finalize", "will_return", "blocked", "unsupported", "stays_finalized")
+_BOOTLOADER_DEVICE_KEYS = ("device_id", "name", "stage", "reason_code", "reason", "agent_version", "loader_boots", "attempts", "retry_at", "last_error")
+
+
+def _bootloader_get(client: AdmiralClient, fid: str, org_id: str, suffix: str = "", params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """One GET under /fleets/{id}/bootloader; None on a platform without the setting (404 or 503)."""
+    try:
+        data = client.get(f"fleets/{fid}/bootloader{suffix}", org_id=org_id, params=params)
+    except AdmiralAPIError as exc:
+        if exc.status in (404, 503):
+            return None
+        raise
+    return data if isinstance(data, dict) else {}
+
+
+def _bootloader_setting(data: dict[str, Any]) -> dict[str, Any]:
+    kind = data.get("bootloader")
+    return {"bootloader": kind if isinstance(kind, str) and kind else "none", "finalize": data.get("finalize") is True}
+
+
+def _bootloader_words(setting: dict[str, Any]) -> str:
+    return setting["bootloader"] + (" with finalize" if setting["finalize"] else "")
+
+
+def _api_error_code(exc: AdmiralAPIError) -> str | None:
+    data = exc.body.get("data") if isinstance(exc.body, dict) else None
+    code = data.get("error_code") if isinstance(data, dict) else None
+    return code if isinstance(code, str) else None
+
+
+@mcp.tool(
+    description=(
+        "A fleet's bootloader setting (GET /fleets/{id}/bootloader): whether the platform has it enabled, the setting "
+        "(grub, admiral-boot or none = never set), finalize, who changed it and when, and how many devices are in each stage "
+        "(grub, unsupported, blocked, pending, hop, record, finalized, failed). devices=true also lists the devices with their "
+        "stage and the reason a device is blocked or failed, as the platform words it (GET /fleets/{id}/bootloader/devices; "
+        "stage filters, search is part of a device name or an id, page/limit page the list, limit at most 200; they apply "
+        "only with devices=true). A platform without the setting answers that it is not available."
+    ),
+    annotations=_READ_ONLY,
+)
+def get_fleet_bootloader(
+    fleet: str,
+    organization_id: str | None = None,
+    devices: bool = False,
+    stage: str | None = None,
+    search: str | None = None,
+    page: int = 1,
+    limit: int = 50,
+) -> str:
+    try:
+        client, org_id = _ctx(organization_id)
+        fl = _find_fleet(client, org_id, fleet)
+        fid = fl["id"]
+        data = _bootloader_get(client, fid, org_id)
+        listing = None
+        if data is not None and devices:
+            page, limit = max(1, page), min(max(1, limit), 200)
+            listing = _bootloader_get(client, fid, org_id, "/devices", {"page": page, "limit": limit, "stage": stage, "search": search})
+        if data is None or (devices and listing is None):
+            return _dumps({"summary": _BOOTLOADER_UNAVAILABLE, "available": False, "fleet": _ref(fl)})
+        setting = _bootloader_setting(data)
+        raw_counts = data.get("counts")
+        counts: dict[str, Any] = raw_counts if isinstance(raw_counts, dict) else {}
+        parts = [f"{counts[k]} {label}" for k, label in _BOOTLOADER_STAGES if counts.get(k)]
+        enabled = data.get("enabled") is not False
+        summary = f"{fl.get('name')}: bootloader {_bootloader_words(setting)}"
+        summary += f"; {counts.get('total', 0)} devices" + (f" ({', '.join(parts)})" if parts else "") if counts else ""
+        summary += "." if enabled else ". Setting admiral-boot is not enabled on this platform."
+        out: dict[str, Any] = {
+            "summary": summary,
+            "fleet": _ref(fl),
+            "enabled": enabled,
+            **setting,
+            **{k: data[k] for k in ("updated_at", "updated_by") if data.get(k)},
+            "counts": counts,
+        }
+        next_steps: list[dict[str, Any]] = [{"tool": "set_fleet_bootloader", "why": "Change the setting (previews first)."}]
+        if listing is not None:
+            rows = [{k: r[k] for k in _BOOTLOADER_DEVICE_KEYS if k in r} for r in listing.get("devices") or [] if isinstance(r, dict)]
+            total = listing.get("total")
+            out["devices"] = {"total": total, "page": page, "limit": limit, "items": rows}
+            if isinstance(total, int) and total > page * limit:
+                args = {"fleet": fid, "devices": True, "stage": stage, "search": search, "page": page + 1, "limit": limit}
+                next_steps.insert(0, {"tool": "get_fleet_bootloader", "why": "Next page of devices.", "arguments": {k: v for k, v in args.items() if v is not None}})
+        else:
+            next_steps.insert(0, {"tool": "get_fleet_bootloader", "why": "List the devices with their stage and reason.", "arguments": {"fleet": fid, "devices": True}})
+        out["next"] = next_steps
+        return _dumps(out)
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool(
+    description=(
+        "Set a fleet's bootloader (PUT /fleets/{id}/bootloader). kind=admiral-boot: eligible devices move themselves from "
+        "GRUB to the admiral-boot loader, unattended; devices that are not ready wait and are not changed, and each device that "
+        "moves restarts once when its maintenance rules allow. kind=grub: devices that moved but are not finalized return to GRUB. "
+        "kind=none clears the setting; devices stay where they are. finalize=true (only with admiral-boot) also removes the "
+        "firmware's own way back to GRUB: irreversible for those devices, which stay on admiral-boot even if the fleet is set back "
+        "to grub. The preview shows how many devices would move, finalize, return, wait or stay. A platform that has not enabled "
+        "the setting refuses admiral-boot. Destructive: without confirm=true nothing is changed and the preview is returned; "
+        "confirm after the user explicitly agrees. Read back from the API."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True),
+)
+def set_fleet_bootloader(
+    fleet: str,
+    kind: str,
+    finalize: bool = False,
+    organization_id: str | None = None,
+    confirm: bool = False,
+) -> str:
+    return _toggle_call(lambda: _set_bootloader(fleet, kind, finalize, organization_id, confirm))
+
+
+def _bootloader_put(client: AdmiralClient, fid: str, org_id: str, body: dict[str, Any]) -> Any:
+    try:
+        return client.put(f"fleets/{fid}/bootloader", org_id=org_id, json=body)
+    except AdmiralAPIError as exc:
+        if exc.status == 503 and _api_error_code(exc) == "bootloader_policy_disabled":
+            raise ToolRefusal(_BOOTLOADER_DISABLED) from exc
+        raise
+
+
+def _bootloader_preview(client: AdmiralClient, fid: str, org_id: str, body: dict[str, Any]) -> dict[str, int]:
+    """Ask the platform what the change would do: the PUT without confirm answers 422 with counts and changes nothing."""
+    try:
+        _bootloader_put(client, fid, org_id, body)
+    except AdmiralAPIError as exc:
+        if exc.status == 422 and _api_error_code(exc) == "confirmation_required":
+            raw = ((exc.body or {}).get("data") or {}).get("preview")
+            raw = raw if isinstance(raw, dict) else {}
+            return {k: raw[k] for k in _BOOTLOADER_PREVIEW_KEYS if isinstance(raw.get(k), int) and not isinstance(raw[k], bool)}
+        raise
+    raise ToolRefusal("No change: the platform reports that the fleet already has this bootloader setting.")
+
+
+def _set_bootloader(fleet: str, kind: str, finalize: bool, organization_id: str | None, confirm: bool) -> str:
+    finalize = bool(finalize)
+    if kind not in _BOOTLOADER_KINDS:
+        raise ToolRefusal(f"kind must be one of grub, admiral-boot or none, not {kind!r}. Nothing was changed.")
+    if finalize and kind != "admiral-boot":
+        raise ToolRefusal("finalize only applies with kind admiral-boot. Nothing was changed.")
+    client, org_id = _ctx(organization_id)
+    fl = _find_fleet(client, org_id, fleet)
+    fid = fl["id"]
+    cur = _bootloader_get(client, fid, org_id)
+    if cur is None:
+        raise ToolRefusal(_BOOTLOADER_UNAVAILABLE)
+    before = _bootloader_setting(cur)
+    want = {"bootloader": kind, "finalize": finalize}
+    if before == want:
+        raise ToolRefusal(f"No change: {fl.get('name')} already has this bootloader setting.", before=before)
+    body = {"bootloader": "" if kind == "none" else kind, "finalize": finalize}
+    warnings: list[str] = []
+    if kind == "admiral-boot":
+        warnings += [
+            "Devices that are not ready wait and are not changed.",
+            "Each device that moves restarts once, when its maintenance rules allow a restart.",
+        ]
+    if kind == "grub":
+        warnings.append("Devices that moved but are not finalized return to GRUB; finalized devices stay on admiral-boot.")
+    if kind == "none":
+        warnings.append("This clears the setting: devices stay where they are and are sent nothing further.")
+    if finalize:
+        warnings.append(
+            "Finalize removes the firmware's own way back to GRUB. A finalized device stays on admiral-boot even if the fleet is set back to grub."
+        )
+    gate = _gate(
+        confirm,
+        "set_fleet_bootloader",
+        f"change the bootloader setting of fleet {fl.get('name')}: {_bootloader_words(before)} → {_bootloader_words(want)}.",
+        action={"fleet": _ref(fl), "changes": "which bootloader the fleet's devices run, and whether GRUB stays as their fallback"},
+        args={"fleet": fid, "kind": kind, "finalize": finalize},
+        org_id=org_id,
+        preview=None if confirm is True else {"before": before, "after": want, "devices": _bootloader_preview(client, fid, org_id, body)},
+        irreversible=finalize,
+        warnings=warnings,
+    )
+    if gate:
+        return gate
+    _bootloader_put(client, fid, org_id, {**body, "confirm": True})
+    after = _bootloader_get(client, fid, org_id) or {}
+    now = _bootloader_setting(after)
+    confirmed = now == want
+    return _dumps(
+        {
+            "summary": f"{fl.get('name')}: bootloader {_bootloader_words(before)} → {_bootloader_words(now)}" + ("" if confirmed else " (NOT confirmed by read-back)") + ".",
+            "fleet": _ref(fl),
+            "before": before,
+            "after": now,
+            "counts": after.get("counts"),
+            "read_back": {"confirmed": confirmed},
+            "next": [{"tool": "get_fleet_bootloader", "why": "Follow the devices.", "arguments": {"fleet": fid, "devices": True}}],
         }
     )
 

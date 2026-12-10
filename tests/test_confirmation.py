@@ -28,6 +28,25 @@ FILE = "eeeeeeee-1111-2222-3333-444444444444"
 READ_ONLY_POSTS = ("/rollouts/impact", "/alerting/rules/preview", "/metrics/logs/query")
 
 
+# Bodies of the fleet bootloader routes, synthetic data, as the API answers (envelope included).
+BL_GET_SET = '{"success":true,"msg":"Success","code":200,"data":{"enabled":true,"bootloader":"admiral-boot","finalize":false,"updated_at":"2026-12-10T00:00:00Z","updated_by":"user-1","counts":{"total":12,"grub":3,"unsupported":1,"blocked":2,"pending":1,"hop":1,"record":3,"finalized":1,"failed":0}}}'
+BL_GET_UNSET = '{"success":true,"msg":"Success","code":200,"data":{"enabled":false,"bootloader":"","finalize":false,"counts":{"total":0,"grub":0,"unsupported":0,"blocked":0,"pending":0,"hop":0,"record":0,"finalized":0,"failed":0}}}'
+BL_422 = '{"success":false,"msg":"this changes the boot path of the fleet\'s devices: send confirm true to apply it","code":422,"data":{"error_code":"confirmation_required","preview":{"total":12,"will_move":9,"will_finalize":0,"will_return":0,"blocked":2,"unsupported":1,"stays_finalized":0}}}'
+BL_503 = '{"success":false,"msg":"the bootloader setting is not enabled on this platform","code":503,"data":{"error_code":"bootloader_policy_disabled"}}'
+
+
+def raw(status: int, text: str) -> httpx.Response:
+    return httpx.Response(status, content=text.encode(), headers={"Content-Type": "application/json"})
+
+
+def _unconfirmed_bootloader_put(request: httpx.Request) -> bool:
+    """The preview of the bootloader setting is a PUT without confirm: the platform answers 422 and changes nothing."""
+    if request.method != "PUT" or not request.url.path.endswith("/bootloader"):
+        return False
+    body = json.loads(request.content or b"{}")
+    return isinstance(body, dict) and body.get("confirm") is not True
+
+
 class GuardedAPI(FakeAPI):
     """FakeAPI that answers unknown GETs with an empty body and records every request that could write."""
 
@@ -46,6 +65,7 @@ class GuardedAPI(FakeAPI):
                 # compose: the translation persists nothing, the update only checks with dryRun=true
                 or path == "/configurations:importCompose"
                 or (path.endswith(":importCompose") and request.url.params.get("dryRun") == "true")
+                or _unconfirmed_bootloader_put(request)
             )
             if not read_only:
                 self.violations.append(f"{request.method} {path}")
@@ -123,6 +143,8 @@ def world() -> GuardedAPI:
     on("GET", f"/fleets/{FLEET}/custom-metrics", ok({"enabled": False}))
     on("GET", f"/fleets/{FLEET}/security-policy", ok({"fleet_id": FLEET, "require_tpm": False, "require_secure_boot": False, "require_disk_encryption": False, "require_recovery_key_escrow": False, "enforced": False, "devices_total": 4, "devices_noncompliant": 0, "devices_not_reported": 0, "can_manage": True}))
     on("GET", f"/fleets/{FLEET}/usb-policy", ok({"fleet_id": FLEET, "policy": None}))
+    on("GET", f"/fleets/{FLEET}/bootloader", raw(200, BL_GET_UNSET.replace('"enabled":false', '"enabled":true')))
+    on("PUT", f"/fleets/{FLEET}/bootloader", raw(422, BL_422))
     on("GET", f"/devices/{DEV}/usb-policy", ok({"deviceId": DEV, "fleet_id": FLEET, "device_override": {"mode": "off", "allow": []}, "fleet_policy": None, "effective": {"mode": "off", "allow": []}, "source": "device"}))
     rule = {"id": RULE, "name": "cpu high", "severity": "warning", "datasource": "metrics", "expr": "up == 0", "enabled": True, "interval_seconds": 60, "for_seconds": 0}
     on("GET", "/alerting/rules", ok([rule]))
@@ -207,6 +229,7 @@ def _cases(tmp_path) -> dict[str, dict[str, Any]]:
         "set_fleet_proxy_policy": {"fleet": FLEET, "public_allowed": True},
         "enable_edgewire": {},
         "set_fleet_security_policy": {"fleet": FLEET, "require_tpm": True},
+        "set_fleet_bootloader": {"fleet": FLEET, "kind": "admiral-boot"},
         "set_usb_policy": {"fleet": FLEET, "mode": "block_storage_hid"},
         "clear_usb_policy": {"device": "dan-qemu-3"},
         "delete_alert_rule": {"rule": "cpu high"},
@@ -223,7 +246,7 @@ CASE_NAMES = sorted(
     rollback_configuration delete_configuration assign_fleet_configuration set_fleet_update_policy move_device_to_fleet
     set_device_configuration_override reset_device_configuration_override clear_device_configuration_override set_network_configuration
     clear_network_configuration set_fleet_ssh_access set_fleet_image_proxy set_fleet_custom_metrics set_fleet_dev_sessions set_fleet_proxy_policy enable_edgewire
-    set_fleet_security_policy set_usb_policy clear_usb_policy delete_alert_rule update_registry_credential
+    set_fleet_security_policy set_fleet_bootloader set_usb_policy clear_usb_policy delete_alert_rule update_registry_credential
     delete_registry_credential delete_secret_file upload_secret_file""".split()
 )
 IRREVERSIBLE = {"delete_configuration", "delete_alert_rule", "delete_registry_credential", "delete_secret_file", "rollout_control"}

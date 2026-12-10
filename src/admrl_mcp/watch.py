@@ -9,6 +9,7 @@ watch tool returns a short timeline instead of N copies of the state.
 from __future__ import annotations
 
 from collections import Counter
+from datetime import UTC, datetime
 from typing import Any
 
 from .workloadset import service_rows
@@ -73,6 +74,42 @@ def summarise_rollback(rollback: Any) -> dict[str, Any] | None:
     return out or None
 
 
+def _loader_word(value: Any) -> str | None:
+    """A word the device reported (a state or a reason code), printable and at most 200 characters; None otherwise."""
+    if not isinstance(value, str):
+        return None
+    return "".join(ch for ch in value if ch.isprintable())[:200] or None
+
+
+def summarise_bootloader(loader: Any) -> dict[str, Any] | None:
+    """Where the device is in its move to the admiral-boot loader (state.trust.loader); None when it does not report one.
+
+    ``stage`` and ``reason_code`` are the words the device reports, passed on as they are (an unknown one from a newer
+    agent is shown, not rejected). Digests, slot verdicts and seal details are not copied.
+    """
+    if not isinstance(loader, dict):
+        return None
+    retry = loader.get("retryAt")
+    retry_at = None
+    if isinstance(retry, int) and not isinstance(retry, bool) and retry > 0:
+        try:
+            retry_at = datetime.fromtimestamp(retry, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            retry_at = None
+    attempts = loader.get("attempts")
+    return {
+        k: v
+        for k, v in (
+            ("stage", _loader_word(loader.get("state"))),
+            ("reason_code", _loader_word(loader.get("reasonCode"))),
+            ("attempts", attempts if isinstance(attempts, int) and not isinstance(attempts, bool) and attempts > 0 else None),
+            ("retry_at", retry_at),
+            ("finalized", loader.get("finalized") is True),
+        )
+        if v not in (None, "")
+    }
+
+
 def _services_summary(st: dict[str, Any]) -> dict[str, Any]:
     """``{"services": [{name, state, restarts, health, ip}]}`` for a multi-service set, ``{}`` otherwise."""
     rows = service_rows(None, st)
@@ -95,6 +132,7 @@ def summarise_state(state: dict[str, Any] | None) -> dict[str, Any]:
     conditions = st.get("conditions") or []
     local = st.get("localOverride")
     system = st.get("system") or {}
+    trust = st.get("trust")
     return {
         "observedGeneration": st.get("observedGeneration"),
         "renderedRevision": st.get("renderedRevision"),
@@ -115,6 +153,7 @@ def summarise_state(state: dict[str, Any] | None) -> dict[str, Any]:
         **_services_summary(st),
         "versions": system.get("versions"),
         "rollback": summarise_rollback((st.get("boot") or {}).get("rollback")),
+        "bootloader": summarise_bootloader(trust.get("loader") if isinstance(trust, dict) else None),
         "progress": {
             "targetGeneration": progress.get("targetGeneration"),
             "operations": [compact_operation(op) for op in progress.get("operations") or [] if isinstance(op, dict)],
