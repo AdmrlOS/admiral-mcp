@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from .client import AdmiralAPIError, AdmiralClient
@@ -88,6 +89,47 @@ def _dev_session(device: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _words(raw: Any, keys: tuple[str, ...]) -> dict[str, str]:
+    """The non-empty string values of ``keys`` in ``raw``, copied as the platform sent them."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: raw[k] for k in keys if isinstance(raw.get(k), str) and raw[k]}
+
+
+def _waiver_view(raw: Any) -> dict[str, Any] | None:
+    out: dict[str, Any] = _words(raw, ("until", "reason", "by"))
+    if not out:
+        return None
+    try:
+        out["active"] = datetime.fromisoformat(out["until"].replace("Z", "+00:00")) > datetime.now(timezone.utc)
+    except (KeyError, ValueError, TypeError):  # no until, or one that does not parse, or a naive one
+        pass
+    return out
+
+
+def attestation_view(device: dict[str, Any]) -> dict[str, Any] | None:
+    """The boot attestation of a device row (``attestation``): verdict, the platform's reason text, release, checked,
+    valid until, the waiver and a flag for a verdict reached through a lab root. None when the device was never asked.
+
+    The wording is the platform's (``reason_text``); nothing here words a reason.
+    """
+    raw = device.get("attestation")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    out: dict[str, Any] = _words(raw, ("verdict", "reason", "reason_text", "release_version", "checked_at", "valid_until", "ek_vendor"))
+    if out.get("ek_vendor") == "lab":
+        out["lab_root"] = True
+    waiver = _waiver_view(raw.get("waiver"))
+    if waiver:
+        out["waiver"] = waiver
+    return out or None
+
+
+def restricted_view(device: dict[str, Any]) -> dict[str, str] | None:
+    """``restricted`` of a device row: set while the device holds the restricted credential; None otherwise."""
+    return _words(device.get("restricted"), ("reason", "reason_text", "since")) or None
+
+
 def summarise_device(device: dict[str, Any]) -> dict[str, Any]:
     fleet = device.get("fleet") or {}
     online = device.get("isOnline") or device.get("onlineStatus") or {}
@@ -117,6 +159,8 @@ def summarise_device(device: dict[str, Any]) -> dict[str, Any]:
         "notes": device.get("notes") or None,
         "location": device.get("location"),
         **({"dev_session": _dev_session(device)} if _dev_session(device) else {}),
+        **({"attestation": attestation_view(device)} if attestation_view(device) else {}),
+        **({"restricted": restricted_view(device)} if restricted_view(device) else {}),
     }
 
 

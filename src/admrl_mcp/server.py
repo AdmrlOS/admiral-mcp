@@ -101,6 +101,11 @@ How to answer naturally:
   get_usb_policy / set_usb_policy / clear_usb_policy (fleet or device), set_fleet_image_proxy (billed) with
   get_image_proxy_usage, set_fleet_security_policy, set_fleet_custom_metrics. A 402 is a billing entitlement, not a fault.
   get_fleet_bootloader / set_fleet_bootloader read and change a fleet's bootloader (grub, admiral-boot, none; admiral-boot moves devices off GRUB).
+  Boot attestation: get_fleet_policies shows the fleet's setting (off, report, enforce) and device counts per verdict;
+  set_fleet_security_policy changes it (attestation=enforce restricts devices whose boot did not verify). get_device /
+  list_devices show a device's attestation (verdict, reason_text as the platform words it, waiver) and restricted state.
+  waive_device_attestation / end_device_attestation_waiver let ONE device through for a time-boxed, audited window: only on an
+  explicit request, with the reason the user gives.
 - Developer sessions and HTTP proxy: get_device / list_devices(dev_session=true) show who holds a device in a developer session.\
   open_device_proxy opens a browser URL to a configured service of a device (needs the HTTP proxy enabled on the platform),\
   list_proxies shows the caller's open proxies, update_proxy changes one, close_proxy closes one. Proxies are private by default;
@@ -125,7 +130,7 @@ How to answer naturally:
   commands, document patches/pushes, local-override adopt/discard, memory tests, configuration edits/rollbacks/deletes,
   fleet assignment and update policy, moving a device (wipe=true erases its data, irreversible), device overrides,
   rollouts and rollout control, network/USB/SSH/security/registry-proxy/custom-metrics policy, alert rule deletes,
-  registry credential changes/deletes and secret file uploads/deletes.
+  registry credential changes/deletes, secret file uploads/deletes and attestation waivers.
 - Ambiguous names return candidates and change nothing. Every mutating tool reads the state back from the API and
   reports it: trust that, not the 200.
 
@@ -452,7 +457,10 @@ def _device_dev_session(client: AdmiralClient, device_id: str, org_id: str) -> t
     description=(
         "Full device detail: status, tags (device/fleet/effective), notes, last seen, hardware, location. "
         "dev_session in the summary is the developer session holding the device (id, user, since, expires, mounts, image) "
-        "from the device document's status.devSession; it is absent when no session is active."
+        "from the device document's status.devSession; it is absent when no session is active. attestation in the summary is "
+        "the device's boot attestation (verdict, reason and reason_text as the platform words it, release_version, checked_at, "
+        "valid_until, lab_root, waiver {until, reason, by, active}); restricted is set while the device holds the restricted "
+        "credential (its fleet enforces attestation and its boot did not verify). Both are absent when not applicable."
     ),
     annotations=_READ_ONLY,
 )
@@ -6557,7 +6565,7 @@ def _usb_view(payload: Any) -> dict[str, Any] | None:
         "All policies of one fleet in a single call: SSH access (GET /fleets/{id}/ssh; on by default, off refuses remote "
         "shells), USB policy (/usb-policy: off, block_storage_hid or allowlist with rules), registry proxy (/image-proxy: "
         "image pulls over the control plane, billed by data carried), security policy (/security-policy: required TPM, "
-        "secure boot, disk encryption, recovery-key escrow, plus how many devices are non-compliant) and custom workload "
+        "secure boot, disk encryption, recovery-key escrow, plus how many devices are non-compliant, the boot attestation setting off/report/enforce and device counts per verdict: attested, waived, failed, cannot_verify, unattestable, not_asked, restricted) and custom workload "
         "metrics (/custom-metrics) and developer sessions (/dev-sessions: whether admrl dev is allowed, max session life in seconds, 0 = unbounded). A policy the organisation is not entitled to is reported as such (402), not as a "
         "failure. fleet = name or UUID. Read-only. Change them with set_fleet_ssh_access, set_usb_policy, "
         "set_fleet_image_proxy, set_fleet_security_policy, set_fleet_custom_metrics, set_fleet_dev_sessions."
@@ -6580,7 +6588,7 @@ def get_fleet_policies(fleet: str, organization_id: str | None = None) -> str:
             f"ssh {'on' if ssh_on else 'off'}" if ssh_on is not None else None,
             f"usb {usb_v['mode']}" + ("" if usb_v.get("set", True) else " (not set)") if usb_v else None,
             f"registry proxy {(proxy.get('mode') or 'auto') if proxy_on else 'off'}" if proxy_on is not None else None,
-            ("security " + ("enforced" if sec_d.get("enforced") else "not enforced")) if sec_d else None,
+            ("security " + ("enforced" if sec_d.get("enforced") else "not enforced") + (f", attestation {sec_d['attestation']}" if isinstance(sec_d.get("attestation"), str) and sec_d["attestation"] else "")) if sec_d else None,
             f"custom metrics {'on' if metrics_on else 'off'}" if metrics_on is not None else None,
             ("dev sessions " + (f"allowed (max {dev_v['max_life_seconds']}s)" if dev_v["max_life_seconds"] else "allowed") if dev_v["allowed"] else "dev sessions off") if dev_v else None,
         ]
@@ -6595,6 +6603,7 @@ def get_fleet_policies(fleet: str, organization_id: str | None = None) -> str:
                     **{k: sec_d.get(k) for k in ("require_tpm", "require_secure_boot", "require_disk_encryption", "require_recovery_key_escrow", "enforced")},
                     "devices": {"total": sec_d.get("devices_total"), "non_compliant": sec_d.get("devices_noncompliant"), "not_reported": sec_d.get("devices_not_reported")},
                     "can_manage": sec_d.get("can_manage"),
+                    **{k: sec_d[k] for k in ("attestation", "attestation_counts") if k in sec_d},
                 }
                 if sec_d
                 else None
@@ -7601,8 +7610,13 @@ def get_image_proxy_usage(fleet: str, start: str | None = None, end: str | None 
         "Set a fleet's security policy (PUT /fleets/{id}/security-policy): require_tpm, require_secure_boot, "
         "require_disk_encryption, require_recovery_key_escrow. Only the flags you pass change; the PUT replaces the whole "
         "policy, so the tool re-sends the others from the current policy. Devices that do not meet an enforced "
-        "requirement are reported non-compliant (the preview shows the current compliance counts). Destructive: without "
-        "confirm=true it only shows before/after; confirm after the user agrees."
+        "requirement are reported non-compliant (the preview shows the current compliance counts). attestation (off, report "
+        "or enforce; omitted keeps the current value) is whether the fleet's devices are asked to prove what booted: report only "
+        "records the verdict; enforce gives a device whose boot did not verify a restricted credential at its next renew (it "
+        "keeps running its workloads and is sent no configuration, secrets, SSH keys or EdgeWire sessions until its boot verifies "
+        "or a waiver is set), and a platform that has not enabled it refuses. The preview of a change to or from enforce carries "
+        "the platform's per-class device counts (would_restrict, attested, waived, cannot_verify, unattestable, not_asked, "
+        "restricted). Destructive: without confirm=true it only shows before/after; confirm after the user agrees."
     ),
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True),
 )
@@ -7612,17 +7626,56 @@ def set_fleet_security_policy(
     require_secure_boot: bool | None = None,
     require_disk_encryption: bool | None = None,
     require_recovery_key_escrow: bool | None = None,
+    attestation: str | None = None,
     organization_id: str | None = None,
     confirm: bool = False,
 ) -> str:
     keys = ("require_tpm", "require_secure_boot", "require_disk_encryption", "require_recovery_key_escrow")
     asked = dict(zip(keys, (require_tpm, require_secure_boot, require_disk_encryption, require_recovery_key_escrow)))
-    return _toggle_call(lambda: _set_security_policy(fleet, {k: v for k, v in asked.items() if v is not None}, organization_id, confirm))
+    return _toggle_call(lambda: _set_security_policy(fleet, {k: v for k, v in asked.items() if v is not None}, attestation, organization_id, confirm))
 
 
-def _set_security_policy(fleet: str, asked: dict[str, bool], organization_id: str | None, confirm: bool) -> str:
-    if not asked:
-        raise ToolRefusal("Nothing to change: pass at least one of require_tpm, require_secure_boot, require_disk_encryption, require_recovery_key_escrow.")
+_ATTESTATION_SETTINGS = ("off", "report", "enforce")
+_ATTESTATION_UNAVAILABLE = "The fleet attestation setting is not available on this platform."
+_ATTESTATION_PREVIEW_KEYS = ("devices_total", "would_restrict", "attested", "waived", "cannot_verify", "unattestable", "not_asked", "restricted")
+
+
+def _attestation_setting(data: dict[str, Any]) -> str:
+    value = data.get("attestation")
+    return value if value in _ATTESTATION_SETTINGS else "off"
+
+
+def _security_policy_put(client: AdmiralClient, fid: str, org_id: str, body: dict[str, Any]) -> Any:
+    try:
+        return client.put(f"fleets/{fid}/security-policy", org_id=org_id, json=body)
+    except AdmiralAPIError as exc:
+        if exc.status == 503 and _api_error_code(exc) == "attestation_enforce_disabled":
+            raise ToolRefusal(f"{exc.message}. Nothing was changed.") from exc
+        raise
+
+
+def _attestation_preview(client: AdmiralClient, fid: str, org_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """Ask the platform what a change to or from enforce would do: the PUT without confirm answers 422 with counts and changes nothing."""
+    try:
+        _security_policy_put(client, fid, org_id, body)
+    except AdmiralAPIError as exc:
+        if exc.status == 422 and _api_error_code(exc) == "confirmation_required":
+            data = exc.body.get("data") if isinstance(exc.body, dict) else None
+            raw = data.get("preview") if isinstance(data, dict) else None
+            raw = raw if isinstance(raw, dict) else {}
+            out: dict[str, Any] = {k: raw[k] for k in _ATTESTATION_PREVIEW_KEYS if isinstance(raw.get(k), int) and not isinstance(raw[k], bool)}
+            if raw.get("direction") in ("enable", "disable"):
+                out["direction"] = raw["direction"]
+            return out
+        raise
+    raise ToolRefusal("The platform did not ask for confirmation, so the change may already be applied. Read the fleet policy with get_fleet_policies.")
+
+
+def _set_security_policy(fleet: str, asked: dict[str, bool], attestation: str | None, organization_id: str | None, confirm: bool) -> str:
+    if not asked and attestation is None:
+        raise ToolRefusal("Nothing to change: pass at least one of require_tpm, require_secure_boot, require_disk_encryption, require_recovery_key_escrow, attestation.")
+    if attestation is not None and attestation not in _ATTESTATION_SETTINGS:
+        raise ToolRefusal(f"attestation must be one of off, report or enforce, not {attestation!r}. Nothing was changed.")
     client, org_id = _ctx(organization_id)
     fl = _find_fleet(client, org_id, fleet)
     fid = fl["id"]
@@ -7630,33 +7683,58 @@ def _set_security_policy(fleet: str, asked: dict[str, bool], organization_id: st
     cur = cur if isinstance(cur, dict) else {}
     keys = ("require_tpm", "require_secure_boot", "require_disk_encryption", "require_recovery_key_escrow")
     before = {k: bool(cur.get(k)) for k in keys}
-    body = {**before, **asked}
-    if body == before:
+    body: dict[str, Any] = {**before, **asked}
+    want_attestation = None
+    if attestation is not None:
+        if "attestation" not in cur:
+            raise ToolRefusal(_ATTESTATION_UNAVAILABLE)
+        was_attestation = _attestation_setting(cur)
+        if attestation != was_attestation:
+            want_attestation = attestation
+            before = {**before, "attestation": was_attestation}
+            body["attestation"] = attestation
+    if want_attestation is None and all(body[k] == before[k] for k in keys):
         raise ToolRefusal(f"No change: {fl.get('name')} already has this security policy.", before=before)
     if cur.get("can_manage") is False:
         raise ToolRefusal("The caller cannot manage this fleet's security policy (can_manage=false).", before=before)
-    changed = [f"{k} {before[k]} → {body[k]}" for k in keys if body[k] != before[k]]
+    changed = [f"{k} {before[k]} → {body[k]}" for k in (*keys, "attestation") if k in body and body[k] != before[k]]
+    # Only a change to or from enforce is asked to be confirmed by the platform; its 422 carries the counts.
+    crossing = want_attestation is not None and (before["attestation"] == "enforce") != (want_attestation == "enforce")
+    devices: dict[str, Any] = {"total": cur.get("devices_total"), "non_compliant_now": cur.get("devices_noncompliant"), "not_reported": cur.get("devices_not_reported")}
+    effect = f"change the security policy of fleet {fl.get('name')}: {'; '.join(changed)}."
+    warnings = ["Enforcing a requirement marks devices that cannot meet it as non-compliant."] if asked else []
+    if crossing:
+        if confirm is not True:
+            devices["attestation"] = counts = _attestation_preview(client, fid, org_id, {**{k: before[k] for k in keys}, "attestation": want_attestation})
+            if want_attestation == "enforce" and "would_restrict" in counts:
+                effect += f" {counts['would_restrict']} of {counts.get('devices_total', '?')} devices would be restricted at their next renew."
+            elif want_attestation != "enforce" and counts.get("restricted"):
+                effect += f" {counts['restricted']} restricted devices would get a full credential again at their next renew."
+        warnings.append(
+            "A restricted device keeps running its workloads but is sent no configuration, secrets, SSH keys or EdgeWire sessions until its boot verifies or a waiver is set."
+            if want_attestation == "enforce"
+            else "Restricted devices get a full credential again at their next renew."
+        )
     gate = _gate(
         confirm,
         "set_fleet_security_policy",
-        f"change the security policy of fleet {fl.get('name')}: {'; '.join(changed)}.",
-        action={"fleet": _ref(fl), "changes": "which devices count as compliant (TPM, secure boot, disk encryption, key escrow)"},
-        args={"fleet": fid, **asked},
+        effect,
+        action={"fleet": _ref(fl), "changes": "which devices count as compliant (TPM, secure boot, disk encryption, key escrow) and what is asked of their boot"},
+        args={"fleet": fid, **asked, **({"attestation": want_attestation} if want_attestation else {})},
         org_id=org_id,
-        preview={
-            "before": before,
-            "after": body,
-            "devices": {"total": cur.get("devices_total"), "non_compliant_now": cur.get("devices_noncompliant"), "not_reported": cur.get("devices_not_reported")},
-        },
-        warnings=["Enforcing a requirement marks devices that cannot meet it as non-compliant."],
+        preview={"before": before, "after": body, "devices": devices},
+        warnings=warnings,
     )
     if gate:
         return gate
-    client.put(f"fleets/{fid}/security-policy", org_id=org_id, json=body)
+    _security_policy_put(client, fid, org_id, {**body, **({"confirm": True} if crossing else {})})
     after = client.get(f"fleets/{fid}/security-policy", org_id=org_id)
     after = after if isinstance(after, dict) else {}
-    now = {k: bool(after.get(k)) for k in keys}
-    confirmed = now == body
+    now: dict[str, Any] = {k: bool(after.get(k)) for k in keys}
+    confirmed = now == {k: body[k] for k in keys}
+    if want_attestation:
+        now["attestation"] = _attestation_setting(after)
+        confirmed = confirmed and now["attestation"] == want_attestation
     return _dumps(
         {
             "summary": f"{fl.get('name')}: security policy {'; '.join(changed)}" + ("" if confirmed else " (NOT confirmed by read-back)") + ".",
@@ -7664,6 +7742,7 @@ def _set_security_policy(fleet: str, asked: dict[str, bool], organization_id: st
             "before": before,
             "after": now,
             "devices": {"total": after.get("devices_total"), "non_compliant": after.get("devices_noncompliant"), "not_reported": after.get("devices_not_reported")},
+            **({"attestation_counts": after["attestation_counts"]} if want_attestation and isinstance(after.get("attestation_counts"), dict) else {}),
             "read_back": {"confirmed": confirmed},
         }
     )
@@ -7881,6 +7960,121 @@ def _set_bootloader(fleet: str, kind: str, finalize: bool, organization_id: str 
             "next": [{"tool": "get_fleet_bootloader", "why": "Follow the devices.", "arguments": {"fleet": fid, "devices": True}}],
         }
     )
+
+
+# ------------------------------------------------ device attestation waiver ---
+
+
+def _device_row(client: AdmiralClient, device_id: str, org_id: str) -> dict[str, Any]:
+    detail = client.get_device(device_id, org_id=org_id)
+    return summarise_device(detail if isinstance(detail, dict) else {})
+
+
+@mcp.tool(
+    description=(
+        "Waive boot attestation for ONE device (POST /devices/{id}/attestation/waiver). A waiver makes the platform treat the "
+        "device as attested for the window: if its fleet enforces boot attestation, the device gets a full credential at its next "
+        "renew instead of the restricted one, so it is sent configuration, secrets, SSH keys and EdgeWire sessions again, even "
+        "though its boot did not verify. A waiver never covers a device whose release was revoked or retired (reason "
+        "statement_refused). It is time-boxed (minutes, default 60, at most 1440), replaces any earlier waiver of the device, "
+        "and is recorded in the audit log with the caller and the reason (reason is required, 1 to 500 characters). The device is "
+        "asked to attest again meanwhile. Needs the recover permission on the device. Use it only when the user explicitly asks "
+        "to let this device through, with the reason they give; never to make a failed device look healthy. End it early with "
+        "end_device_attestation_waiver. Destructive: without confirm=true it only shows the device's attestation and the "
+        "waiver that would be set; confirm after the user explicitly agrees. Read back from the API."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False),
+)
+def waive_device_attestation(
+    device: str,
+    reason: str,
+    minutes: int = 60,
+    organization_id: str | None = None,
+    confirm: bool = False,
+) -> str:
+    try:
+        reason = (reason or "").strip()
+        if not reason:
+            raise ToolRefusal("reason is required: say why this device is let through. Nothing was changed.")
+        if isinstance(minutes, bool) or not isinstance(minutes, int):
+            raise ToolRefusal("minutes must be a whole number (default 60, at most 1440). Nothing was changed.")
+        found = _resolve_device(device, organization_id)
+        if not found.get("match"):
+            return _dumps(found)
+        match, org_id = found["match"], found["organization_id"]
+        client = get_client()
+        now = _device_row(client, match["id"], org_id)
+        name = match.get("name") or match["id"]
+        gate = _gate(
+            confirm,
+            "waive_device_attestation",
+            f"waive boot attestation of {name} for {minutes} minutes, reason: {reason}. The platform treats the device as attested until the waiver ends.",
+            action={"device": {"id": match["id"], "name": match.get("name")}, "minutes": minutes, "reason": reason, "changes": "the device counts as attested for the window"},
+            args={"device": match["id"], "reason": reason, "minutes": minutes},
+            org_id=org_id,
+            preview={"device": match, **{k: now[k] for k in ("attestation", "restricted") if k in now}},
+            warnings=[
+                "The waiver is audited with your user and this reason.",
+                "If the fleet enforces boot attestation the device gets its full credential at its next renew, which is at most a day away.",
+            ],
+        )
+        if gate:
+            return gate
+        reply = client.post(f"devices/{match['id']}/attestation/waiver", org_id=org_id, json={"reason": reason, "minutes": minutes})
+        granted = reply.get("waiver") if isinstance(reply, dict) else None
+        after = _device_row(client, match["id"], org_id)
+        waiver = (after.get("attestation") or {}).get("waiver") or {}
+        until = granted.get("until") if isinstance(granted, dict) else None
+        confirmed = bool(until) and waiver.get("until") == until and waiver.get("active") is not False
+        return _dumps(
+            {
+                "summary": f"{name}: boot attestation waived until {waiver.get('until') or until}" + ("" if confirmed else " (NOT confirmed by read-back)") + ".",
+                "device": match,
+                "waiver": granted,
+                "attestation": after.get("attestation"),
+                "read_back": {"confirmed": confirmed},
+                "next": [{"tool": "end_device_attestation_waiver", "why": "End the waiver before it runs out.", "arguments": {"device": match["id"]}}],
+            }
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool(
+    description=(
+        "End the boot attestation waiver of ONE device (DELETE /devices/{id}/attestation/waiver). The device is judged by its "
+        "stored verdict again: on a fleet that enforces boot attestation, a device whose boot did not verify gets the restricted "
+        "credential at its next renew. The verdict is kept. Recorded in the audit log. Needs the recover permission on the "
+        "device. Read back from the API."
+    ),
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
+def end_device_attestation_waiver(device: str, organization_id: str | None = None) -> str:
+    try:
+        found = _resolve_device(device, organization_id)
+        if not found.get("match"):
+            return _dumps(found)
+        match, org_id = found["match"], found["organization_id"]
+        client = get_client()
+        name = match.get("name") or match["id"]
+        before = (_device_row(client, match["id"], org_id).get("attestation") or {}).get("waiver")
+        if not before:
+            raise ToolRefusal(f"No change: {name} has no attestation waiver.", device=match)
+        client.delete(f"devices/{match['id']}/attestation/waiver", org_id=org_id)
+        after = _device_row(client, match["id"], org_id)
+        confirmed = not (after.get("attestation") or {}).get("waiver")
+        return _dumps(
+            {
+                "summary": f"{name}: attestation waiver ended" + ("" if confirmed else " (NOT confirmed by read-back)") + ".",
+                "device": match,
+                "ended": before,
+                "attestation": after.get("attestation"),
+                "restricted": after.get("restricted"),
+                "read_back": {"confirmed": confirmed},
+            }
+        )
+    except Exception as exc:
+        return _err(exc)
 
 
 # ------------------------------------------------------------ USB policy ---

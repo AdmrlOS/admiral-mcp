@@ -230,6 +230,7 @@ def _cases(tmp_path) -> dict[str, dict[str, Any]]:
         "enable_edgewire": {},
         "set_fleet_security_policy": {"fleet": FLEET, "require_tpm": True},
         "set_fleet_bootloader": {"fleet": FLEET, "kind": "admiral-boot"},
+        "waive_device_attestation": {"device": "dan-qemu-3", "reason": "known firmware update"},
         "set_usb_policy": {"fleet": FLEET, "mode": "block_storage_hid"},
         "clear_usb_policy": {"device": "dan-qemu-3"},
         "delete_alert_rule": {"rule": "cpu high"},
@@ -246,7 +247,7 @@ CASE_NAMES = sorted(
     rollback_configuration delete_configuration assign_fleet_configuration set_fleet_update_policy move_device_to_fleet
     set_device_configuration_override reset_device_configuration_override clear_device_configuration_override set_network_configuration
     clear_network_configuration set_fleet_ssh_access set_fleet_image_proxy set_fleet_custom_metrics set_fleet_dev_sessions set_fleet_proxy_policy enable_edgewire
-    set_fleet_security_policy set_fleet_bootloader set_usb_policy clear_usb_policy delete_alert_rule update_registry_credential
+    set_fleet_security_policy set_fleet_bootloader waive_device_attestation set_usb_policy clear_usb_policy delete_alert_rule update_registry_credential
     delete_registry_credential delete_secret_file upload_secret_file""".split()
 )
 IRREVERSIBLE = {"delete_configuration", "delete_alert_rule", "delete_registry_credential", "delete_secret_file", "rollout_control"}
