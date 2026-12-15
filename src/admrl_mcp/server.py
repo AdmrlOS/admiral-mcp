@@ -1042,7 +1042,8 @@ def get_device_screenshot(
         "Works for offline and crashing devices. PAT cannot open the live websocket tail. "
         "level is one of debug, info, warn, error, fatal. lookback_hours defaults to 24. "
         "service keeps only the lines of one service of a multi-service workload (matched on the service label or the "
-        "workload.<instance>-<service> source); the window is searched up to 1000 lines deep before filtering. "
+        "workload.<instance>-<service> source): without level/search the backend returns that service's newest `limit` lines "
+        "(log_source telemetry); older backends, or with level/search, the window is read up to 1000 lines deep and filtered here. "
         "Pagination: when page.next_before is set, pass it as `before` to fetch the next-older page "
         "(lookback_hours stays the window size); it is None once the oldest page is reached."
     ),
@@ -1075,8 +1076,9 @@ def get_device_logs(
             end=end,
             level=level,
             search=search,
-            # A service filter runs on the fetched page, so fetch the deepest page the API allows.
-            limit=1000 if target else wanted,
+            limit=wanted,
+            # Filtered server-side when the backend supports it; otherwise fetch_logs reads 1000 lines deep and the filter below does it.
+            services=[target] if target else None,
         )
         logs = payload.get("logs") or []
         has_more = bool(payload.get("has_more"))
@@ -1093,6 +1095,7 @@ def get_device_logs(
             "device": found["match"],
             "query": {"start": start, "end": end, "level": level, "search": search, **({"service": target} if target else {})},
             "log_source": payload.get("source"),
+            **({"service_filter": payload.get("service_filter")} if target else {}),
             "page": {"has_more": has_more, "next_before": log_page_cursor(cursor_from, has_more)},
             "summary": distilled,
             "logs": logs,
@@ -4897,12 +4900,70 @@ def update_device(
         return _err(exc)
 
 
+_MOVE_REASONS = ("os_downgrade", "security_downgrade")
+
+
+def _move_preview(client: AdmiralClient, org_id: str, device_id: str, fleet_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    """What a fleet move would change (GET /devices/{id}/fleet/preview?fleet=): (preview, None) or (None, why unavailable)."""
+    try:
+        preview = client.get(f"devices/{device_id}/fleet/preview", org_id=org_id, params={"fleet": fleet_id})
+    except AdmiralAPIError as exc:
+        if exc.status in (404, 405):
+            return None, f"this backend cannot preview a fleet move ({exc.status})"
+        return None, f"the move preview failed ({exc})"
+    if not isinstance(preview, dict) or "reasons" not in preview or "os" not in preview:
+        return None, "the backend answered the move preview without its fields"
+    return preview, None
+
+
+def _move_warnings(preview: dict[str, Any]) -> list[str]:
+    """Plain-language warnings for a backend move preview."""
+    out: list[str] = []
+    os_: dict[str, Any] = preview["os"] if isinstance(preview.get("os"), dict) else {}
+    trains = " -> ".join(
+        f"{t.get('tag') or 'default'}{' (next)' if t.get('next') else ''}" for t in (os_.get("from_train"), os_.get("to_train")) if isinstance(t, dict)
+    )
+    train_note = f" (release train {trains})" if os_.get("train_changed") and trains else (" (release train changes)" if os_.get("train_changed") else "")
+    if not os_.get("known"):
+        out.append("OS: the device has not reported its hardware yet, so whether the move changes its OS is unknown.")
+    elif os_.get("older"):
+        out.append(
+            f"OS DOWNGRADE: the device would install {os_.get('target_version') or 'an older release'} over {os_.get('current_version') or 'its current release'}"
+            f"{train_note} and reboot. Give the new fleet the same update policy first (set_fleet_update_policy) to keep its OS."
+        )
+    elif os_.get("update"):
+        out.append(f"OS UPDATE: the device would install {os_.get('target_version') or 'another release'}{train_note} and reboot.")
+    elif os_.get("train_changed"):
+        out.append(f"OS: the device follows another release train after the move{train_note}; nothing installs now.")
+    if os_.get("agent_update"):
+        out.append("The device would also receive an agent release.")
+    if os_.get("blocked_reason"):
+        out.append(f"The new fleet cannot deliver an OS release to this hardware ({os_['blocked_reason']}); the device keeps what it runs.")
+    downgrades = [c for c in preview.get("changes") or [] if isinstance(c, dict) and c.get("security_downgrade")]
+    if downgrades:
+        out.append(
+            "SECURITY DOWNGRADE: "
+            + "; ".join(f"{c.get('setting')} {c.get('from')!r} -> {c.get('to')!r}" for c in downgrades)
+            + ". Set the same policy on the new fleet first to keep it."
+        )
+    if preview.get("not_rendered"):
+        out.append("Not previewed: " + ", ".join(map(str, preview["not_rendered"])) + ".")
+    if preview.get("redacted"):
+        out.append("You cannot view the new fleet, so its values are withheld; the reasons still apply.")
+    return out
+
+
 @mcp.tool(
     description=(
         "Move a device to another fleet (PUT /devices/{id}/fleet). The device takes the new fleet's configuration, which is "
-        "pushed to it immediately (the workload changes now, without a rollout), and its fleet-level tags, update window "
-        "and policies change. device = name/UUID/tag (ambiguous matches return candidates); fleet = name or UUID. The "
-        "result shows the device's old and new fleet and the configuration it now resolves to, read back. wipe=true first "
+        "pushed to it immediately (the workload changes now, without a rollout), and its fleet-level tags, update window, OS "
+        "release and policies change. The preview is GET /devices/{id}/fleet/preview: preview.move has the configuration from/to, "
+        "os {current_version, target_version, update, reboot, older, train_changed, ...}, changes [{setting, from, to, "
+        "security_downgrade}] and reasons (os_downgrade, security_downgrade) with a warning for each; a backend without the preview "
+        "says it is unavailable. The preview's next call carries acknowledge = those reasons: confirming acknowledges them. "
+        "A move refused for unacknowledged reasons (409) returns the reasons and the backend's preview. device = name/UUID/tag "
+        "(ambiguous matches return candidates); fleet = name or UUID. The result shows the device's old and new fleet and the "
+        "configuration it now resolves to, read back. wipe=true first "
         "erases the device's payload data (wipe_images: cached images, wipe_volumes: persistent application data, both default on; "
         "wipe_secure: slower secure erase) BEFORE it joins the new fleet, e.g. when the new fleet has different owners: IRREVERSIBLE, "
         "needs a higher device permission than a plain move (403 otherwise) and an online device (504 otherwise), and the move is aborted if the wipe fails. Destructive: without "
@@ -4918,11 +4979,15 @@ def move_device_to_fleet(
     wipe_images: bool = True,
     wipe_volumes: bool = True,
     wipe_secure: bool = False,
+    acknowledge: list[str] | None = None,
     confirm: bool = False,
 ) -> str:
     try:
         if wipe and not (wipe_images or wipe_volumes):
             return _dumps({"error": "wipe needs wipe_images and/or wipe_volumes (the backend rejects a wipe that destroys nothing)."})
+        ack = sorted({str(a).strip() for a in acknowledge or [] if str(a).strip()})
+        if set(ack) - set(_MOVE_REASONS):
+            return _dumps({"error": f"acknowledge takes the preview's reasons only: {', '.join(_MOVE_REASONS)}."})
         found = _resolve_device(device, organization_id)
         if not found.get("match"):
             return _dumps(found)
@@ -4944,6 +5009,15 @@ def move_device_to_fleet(
             warnings = [
                 "The new fleet's configuration is pushed to the device immediately (no rollout); its fleet-level tags, update window and policies change too.",
             ]
+            move, unavailable = _move_preview(client, org_id, did, str(target["id"]))
+            reasons = [str(r) for r in (move or {}).get("reasons") or []]
+            if move is not None:
+                warnings += _move_warnings(move)
+            else:
+                warnings.append(
+                    f"No move preview: {unavailable}. What else changes with the fleet (OS release, update window, security and device "
+                    "policies) is not shown: compare get_fleet and get_fleet_policies of both fleets before confirming."
+                )
             if wipe:
                 warnings += [
                     "IRREVERSIBLE DATA LOSS: the device wipes " + " and ".join(wipes) + (" with a secure erase (slower)" if wipe_secure else "") + " BEFORE it joins the new fleet. Deleted data cannot be recovered.",
@@ -4957,6 +5031,9 @@ def move_device_to_fleet(
                 f"move {found['match'].get('name') or did} from {old_fleet.get('name')} to {target.get('name')}"
                 + (f" and WIPE its {' and '.join(wipes)} (irreversible)" if wipe else "")
                 + (f"; it will run {cfg_now.get('name')} @ {new_cfg['assignment']}" if cfg_now else "; the new fleet has no configuration")
+                + ("; it would install an OLDER OS release and reboot" if "os_downgrade" in reasons else "")
+                + ("; its security settings get WEAKER" if "security_downgrade" in reasons else "")
+                + ("; what else changes could not be previewed" if move is None else "")
                 + ".",
                 action={
                     "device": {"id": did, "name": found["match"].get("name")},
@@ -4964,29 +5041,58 @@ def move_device_to_fleet(
                     "to_fleet": _ref(target),
                     "wipe": ({"images": bool(wipe_images), "volumes": bool(wipe_volumes), "secure": bool(wipe_secure)} if wipe else False),
                     "changes": "the device's fleet, configuration, policies" + (" and erases its data" if wipe else ""),
+                    "acknowledges": reasons,
                 },
-                args={"device": did, "fleet": target["id"], "wipe": True if wipe else None, "wipe_images": wipe_images if wipe else None, "wipe_volumes": wipe_volumes if wipe else None, "wipe_secure": True if wipe and wipe_secure else None},
+                args={
+                    "device": did,
+                    "fleet": target["id"],
+                    "wipe": True if wipe else None,
+                    "wipe_images": wipe_images if wipe else None,
+                    "wipe_volumes": wipe_volumes if wipe else None,
+                    "wipe_secure": True if wipe and wipe_secure else None,
+                    "acknowledge": reasons or None,
+                },
                 org_id=org_id,
-                preview={"configuration_after_move": new_cfg, "wipes": wipes},
+                preview={"configuration_after_move": new_cfg, "wipes": wipes, "move": move, "move_preview_unavailable": unavailable},
                 irreversible=wipe,
                 warnings=warnings,
             ) or ""
-        client.put(f"devices/{did}/fleet", org_id=org_id, json=move_body)
+        if ack:
+            move_body["acknowledge"] = ack
+        try:
+            moved = client.put(f"devices/{did}/fleet", org_id=org_id, json=move_body)
+        except AdmiralAPIError as exc:
+            body = exc.body.get("data") if isinstance(exc.body, dict) and isinstance(exc.body.get("data"), dict) else exc.body
+            if exc.status == 409 and isinstance(body, dict) and body.get("error") == "fleet_move_unacknowledged":
+                preview = body.get("preview") if isinstance(body.get("preview"), dict) else {}
+                raise ToolRefusal(
+                    f"Move refused, nothing changed: {exc.message} Show the user these consequences; if they agree, call again with "
+                    "acknowledge listing them.",
+                    reasons=body.get("reasons") or [],
+                    move=preview,
+                    warnings=_move_warnings(preview) if preview else [],
+                ) from exc
+            raise
+        moved = moved if isinstance(moved, dict) else {}
         after = _device_detail(client, did, org_id)
         new_fleet = after.get("fleet") or {}
         confirmed = str(new_fleet.get("id") or "").lower() == str(target["id"]).lower()
         cfg = (new_cfg or {}).get("configuration")
         wiped_note = {"wiped": wipes} if wipe else {}
+        unacked = [str(r) for r in moved.get("warnings") or []]
         return _dumps(
             {
                 "summary": f"{found['match'].get('name')}: {old_fleet.get('name')} → {new_fleet.get('name') or target.get('name')}"
                 + ("" if confirmed else " (NOT confirmed by read-back)")
                 + (f"; now runs {cfg.get('name')} @ {new_cfg['assignment']}" if cfg else "; the new fleet has no configuration")
+                + (f"; NOT acknowledged: {', '.join(unacked)}" if unacked else "")
                 + ".",
                 "device": {"id": did, "name": found["match"].get("name")},
                 "from_fleet": {"id": old_fleet.get("id"), "name": old_fleet.get("name")},
                 "to_fleet": {"id": new_fleet.get("id") or target["id"], "name": new_fleet.get("name") or target.get("name")},
                 "configuration": new_cfg,
+                **({"acknowledged": ack} if ack else {}),
+                **({"warnings": _move_warnings(moved["preview"]) if isinstance(moved.get("preview"), dict) else [], "unacknowledged": unacked} if unacked else {}),
                 **wiped_note,
                 "read_back": {"confirmed": confirmed},
                 "next": [{"tool": "get_device_workload", "why": "Confirm the workload that is running after the move.", "arguments": {"device": did}}],
@@ -5979,6 +6085,20 @@ def explain_workload_failure(
             if ts._level(e) in ("error", "fatal", "critical", "panic", "warn")
             or any(k in ts._source(e) for k in ("workload", "container", "crun", "runtime"))
         ]
+        if svc_rows and "logs" not in ev.get("unavailable", {}):
+            # The general window is dominated by system lines; ask for the services' own newest lines too.
+            window = _rfc3339_hours_ago(lookback_hours)
+            per_service = _safe(
+                lambda: client.fetch_logs(
+                    device_id=match["id"], org_id=org_id, start=window[0], end=window[1], limit=300, services=[r["name"] for r in svc_rows][:32]
+                ),
+                [],
+                "service logs",
+            )
+            if isinstance(per_service, dict) and per_service.get("service_filter") == "server":
+                seen = {(e.get("timestamp"), ts._message(e)) for e in wanted}
+                extra = [e for e in per_service.get("logs") or [] if (e.get("timestamp"), ts._message(e)) not in seen]
+                wanted = sorted(wanted + extra, key=lambda e: str(e.get("timestamp") or ""), reverse=True)
         if svc_rows:
             # The singular runtime fields describe only the first service of a set: each service row carries its own.
             for key in ("failure_count", "last_exit_code", "last_exit_meaning", "last_exit_at", "oom_killed", "oom_events"):

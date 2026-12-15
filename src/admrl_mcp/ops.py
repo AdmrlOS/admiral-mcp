@@ -56,14 +56,32 @@ def pick_service(spec: dict[str, Any], service: str | None) -> str:
     raise ValueError(f"This configuration has {len(names)} services ({', '.join(names)}): pass service=<name>.")
 
 
+def _env_value(value: Any) -> str:
+    """An environment value as the string the strict spec decoder accepts (``map[string]string``)."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _norm_service(svc: dict[str, Any]) -> None:
+    if "env" in svc:
+        # The tools' own argument is called env; the spec field is environment (the decoder rejects env).
+        alias = svc.pop("env")
+        if alias and svc.get("environment"):
+            raise ValueError("A service has both env and environment: use environment only.")
+        if alias:
+            svc["environment"] = alias
     for key in _SERVICE_LISTS:
         if svc.get(key) is None:
             svc[key] = []
     if svc.get("environment") is None:
         svc["environment"] = {}
+    elif not isinstance(svc["environment"], dict):
+        raise ValueError("A service's environment must be an object of NAME: value.")
     else:
-        svc["environment"] = {str(k): v for k, v in svc["environment"].items()}
+        svc["environment"] = {str(k): _env_value(v) for k, v in svc["environment"].items()}
     if isinstance(svc.get("image"), str):
         svc["image"] = svc["image"].strip()
     for port in svc["ports"]:
@@ -76,11 +94,16 @@ def norm_spec(spec: Any) -> dict[str, Any]:
 
     ``null`` collections become ``[]`` / ``{}``, ``desiredState`` is upper-cased (default RUNNING),
     port protocols are lower-cased (default tcp) and images are trimmed (per service for a set).
-    Unknown keys are kept.
+    A version-2 spec loses empty version-1 top-level keys (``command: []``, ``environment: {}`` ...: the
+    strict version-2 decoder rejects them, and older tool output carried them) and a service ``env`` becomes
+    ``environment``. Other unknown keys are kept.
     """
     out = copy.deepcopy(spec) if isinstance(spec, dict) else {}
     if is_v2(out):
         out["version"] = 2
+        for key in LEGACY_SERVICE_KEYS:
+            if key in out and out[key] in (None, "", [], {}):
+                del out[key]
         state = str(out.get("desiredState") or "").strip().upper()
         out["desiredState"] = state or "RUNNING"
         for key in ("volumes", "options"):
@@ -168,18 +191,30 @@ def merge_patch(target: Any, patch: Any) -> Any:
     return result
 
 
+def refuse_legacy_keys(spec: dict[str, Any], what: str = "spec") -> dict[str, Any]:
+    """A version-2 spec with a non-empty version-1 top-level key is refused here: the backend would answer 400."""
+    legacy = sorted(k for k in LEGACY_SERVICE_KEYS if k in spec and spec[k] not in (None, "", [], {}))
+    if is_v2(spec) and legacy:
+        names = ", ".join(sorted(services_of(spec))) or "<name>"
+        raise ValueError(
+            f"{what} has top-level {', '.join(legacy)} next to services: in a version-2 spec they belong inside a service "
+            f"(services.<name>.<field>; services: {names}). Nothing was sent."
+        )
+    return spec
+
+
 def require_service_set(spec: Any, what: str = "spec") -> dict[str, Any]:
     """A caller-supplied whole spec must be the version-2 shape (a non-empty ``services`` map)."""
     if not isinstance(spec, dict):
         raise ValueError(f"{what} must be a JSON object.")  # noqa: TRY004 - every spec validation error is a ValueError
-    if not services_of(spec):
-        legacy = sorted(k for k in LEGACY_SERVICE_KEYS if k in spec)
-        hint = f" Top-level {', '.join(legacy)} must move inside a service." if legacy else ""
-        raise ValueError(
-            f"{what} must be a version-2 spec: {{\"version\": 2, \"services\": {{\"<name>\": {{\"image\": ...}}}}}}.{hint} "
-            "Or pass the individual fields (image, env, ports, command) to describe a single service."
-        )
-    return spec
+    if services_of(spec):
+        return refuse_legacy_keys(spec, what)
+    legacy = sorted(k for k in LEGACY_SERVICE_KEYS if k in spec)
+    hint = f" Top-level {', '.join(legacy)} must move inside a service." if legacy else ""
+    raise ValueError(
+        f"{what} must be a version-2 spec: {{\"version\": 2, \"services\": {{\"<name>\": {{\"image\": ...}}}}}}.{hint} "
+        "Or pass the individual fields (image, env, ports, command) to describe a single service."
+    )
 
 
 def apply_spec_edits(
@@ -206,7 +241,7 @@ def apply_spec_edits(
         if any(v for v in (image, image_tag, env_set, env_unset, patch, service)):
             raise ValueError("spec (full replacement) cannot be combined with image, image_tag, env_set, env_unset, service or patch.")
         require_service_set(replace)
-        return norm_spec(replace), notes
+        return refuse_legacy_keys(norm_spec(replace)), notes
     if image and image_tag:
         raise ValueError("Pass image (full reference) or image_tag (tag only), not both.")
     per_service = bool(image or image_tag or env_set or env_unset)
@@ -247,7 +282,7 @@ def apply_spec_edits(
                 names = ", ".join(sorted(new["services"]))
                 raise ValueError(f"merge_patch keys {legacy} are single-image fields; this configuration is a service set, so use services.<name>.<field> (services: {names}).")
         new = norm_spec(merge_patch(new, patch))
-    return new, notes
+    return refuse_legacy_keys(new), notes
 
 
 _OVERRIDE_SERVICE_OPTIONS = {"read_only_root": "readOnlyRoot", "ephemeral_root": "ephemeralRoot"}

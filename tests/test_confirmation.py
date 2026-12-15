@@ -334,6 +334,11 @@ def test_create_rollout_preview_carries_impact_and_the_exact_request(api):
     assert [r.url.path for r in api.seen if r.method == "POST"] == ["/v1/rollouts/impact"]
 
 
+def _moves(api: GuardedAPI) -> list[httpx.Request]:
+    """Fleet moves: PUT /devices/{id}/fleet."""
+    return [r for r in api.seen if r.method == "PUT" and r.url.path.endswith("/fleet")]
+
+
 def test_move_with_wipe_states_the_data_loss_and_sends_the_wipe_options(api):
     moved = {"v": False}
     api.on("PUT", f"/devices/{DEV}/fleet", lambda r: (moved.update(v=True), ok({"id": DEV}))[1])
@@ -343,9 +348,9 @@ def test_move_with_wipe_states_the_data_loss_and_sends_the_wipe_options(api):
     assert "WIPE" in out["summary"] and "persistent volumes" in out["summary"]
     assert any("IRREVERSIBLE DATA LOSS" in w and "secure erase" in w for w in out["warnings"])
     assert any("higher device permission" in w for w in out["warnings"])
-    assert not [r for r in api.seen if r.method == "PUT"]
+    assert not _moves(api)
     done = json.loads(server.move_device_to_fleet(**out["next"]["arguments"]))
-    body = json.loads([r for r in api.seen if r.method == "PUT"][0].content)
+    body = json.loads(_moves(api)[0].content)
     assert body == {"flotilla_id": FLEET2, "wipe": True, "wipe_options": {"images": True, "volumes": True, "secure": True}}
     assert done["read_back"]["confirmed"] is True and done["wiped"] == ["cached container images", "persistent volumes (application data)"]
 
@@ -355,7 +360,7 @@ def test_move_without_wipe_does_not_mention_or_send_a_wipe(api):
     out = json.loads(server.move_device_to_fleet("dan-qemu-3", "lab"))
     assert out["irreversible"] is False and out["action"]["wipe"] is False and "wipe" not in out["next"]["arguments"]
     json.loads(server.move_device_to_fleet(**out["next"]["arguments"]))
-    assert json.loads([r for r in api.seen if r.method == "PUT"][0].content) == {"flotilla_id": FLEET2}
+    assert json.loads(_moves(api)[0].content) == {"flotilla_id": FLEET2}
 
 
 def test_move_with_wipe_needs_something_to_wipe_and_surfaces_403_504(api):
@@ -380,3 +385,89 @@ def test_the_server_instructions_describe_the_two_step_flow():
     text = server.INSTRUCTIONS
     assert "Two-step confirmation" in text and "confirm=true" in text and "next.arguments" in text
     assert "Never set" in text
+
+
+
+def _guard_backend(api: GuardedAPI, preview: dict[str, Any], *, enforce: bool = False) -> dict[str, Any]:
+    """A backend with the move preview (GET /devices/{id}/fleet/preview) and the move guard (acknowledge)."""
+    state: dict[str, Any] = {"moved": False}
+
+    def fleet(request: httpx.Request) -> httpx.Response:
+        ack = json.loads(request.content).get("acknowledge") or []
+        missing = [r for r in preview["reasons"] if r not in ack]
+        if enforce and missing:
+            return httpx.Response(409, json={"code": 409, "msg": "Move refused: the device would install an OS release older than the one it runs. Acknowledge to proceed.", "data": {"error": "fleet_move_unacknowledged", "reasons": missing, "preview": preview}})
+        state["moved"] = True
+        return ok({"id": DEV, "flotilla_id": FLEET2, **({"warnings": missing, "preview": preview} if missing else {})})
+
+    api.on("PUT", f"/devices/{DEV}/fleet", fleet)
+    api.on("GET", f"/devices/{DEV}/fleet/preview", lambda r: ok(preview) if r.url.params.get("fleet") == FLEET2 else httpx.Response(404, json={"msg": "Fleet not found"}))
+    api.on("GET", f"/devices/{DEV}", lambda r: ok({"id": DEV, "name": "dan-qemu-3", "fleet": {"id": FLEET2, "name": "lab"} if state["moved"] else {"id": FLEET, "name": "shop"}, "isOnline": {"isOnline": True}}))
+    return state
+
+
+DOWNGRADE = {
+    "device_id": DEV,
+    "to_fleet": {"id": FLEET2, "name": "lab"},
+    "configuration": {"from": {"name": "kiosk", "version": 7}, "to": None, "changed": True},
+    "os": {"known": True, "current_version": "2026.12.1", "fleet_target_version": "2026.12.1", "target_version": "2026.11.4", "update": True, "agent_update": False, "reboot": True, "older": True, "train_changed": True, "from_train": {"tag": "stable", "next": True}, "to_train": {"tag": "stable", "next": False}},
+    "changes": [{"setting": "policy.network.hubPQ", "from": "require", "to": "prefer", "security_downgrade": True}, {"setting": "updates.window", "from": None, "to": {"enabled": True}, "security_downgrade": False}],
+    "reasons": ["os_downgrade", "security_downgrade"],
+    "not_rendered": ["network"],
+}
+
+
+def test_move_preview_is_the_backend_preview_and_confirm_acknowledges_its_reasons(api):
+    state = _guard_backend(api, DOWNGRADE)
+
+    out = json.loads(server.move_device_to_fleet("dan-qemu-3", "lab"))
+
+    assert not api.violations and not state["moved"] and not _moves(api)
+    assert [r.url.params["fleet"] for r in api.seen if r.url.path.endswith("/fleet/preview")] == [FLEET2]
+    assert out["preview"]["move"]["os"]["target_version"] == "2026.11.4" and out["action"]["acknowledges"] == ["os_downgrade", "security_downgrade"]
+    assert "OLDER OS release" in out["summary"] and "security settings get WEAKER" in out["summary"]
+    assert any(w.startswith("OS DOWNGRADE") and "2026.11.4 over 2026.12.1" in w and "stable (next) -> stable" in w for w in out["warnings"])
+    assert any(w.startswith("SECURITY DOWNGRADE") and "policy.network.hubPQ 'require' -> 'prefer'" in w for w in out["warnings"])
+    assert "updates.window" not in " ".join(w for w in out["warnings"] if w.startswith("SECURITY"))
+    assert any("Not previewed: network" in w for w in out["warnings"])
+    assert out["next"]["arguments"]["acknowledge"] == ["os_downgrade", "security_downgrade"]
+
+    done = json.loads(server.move_device_to_fleet(**out["next"]["arguments"]))
+
+    assert json.loads(_moves(api)[0].content) == {"flotilla_id": FLEET2, "acknowledge": ["os_downgrade", "security_downgrade"]}
+    assert done["read_back"]["confirmed"] is True and done["acknowledged"] == ["os_downgrade", "security_downgrade"] and "unacknowledged" not in done
+
+
+def test_move_refused_409_returns_the_reasons_and_preview(api):
+    state = _guard_backend(api, DOWNGRADE, enforce=True)
+
+    out = json.loads(server.move_device_to_fleet("dan-qemu-3", "lab", confirm=True))
+
+    assert not state["moved"] and out["reasons"] == ["os_downgrade", "security_downgrade"]
+    assert "Move refused, nothing changed" in out["error"] and out["move"]["os"]["older"] is True
+    assert any(w.startswith("OS DOWNGRADE") for w in out["warnings"])
+
+
+def test_move_warn_only_backend_reports_unacknowledged_consequences(api):
+    _guard_backend(api, DOWNGRADE)
+    done = json.loads(server.move_device_to_fleet("dan-qemu-3", "lab", confirm=True))
+    assert done["unacknowledged"] == ["os_downgrade", "security_downgrade"] and "NOT acknowledged" in done["summary"]
+    assert any(w.startswith("OS DOWNGRADE") for w in done["warnings"])
+    assert "acknowledge" not in json.loads(_moves(api)[0].content)
+
+
+def test_move_acknowledge_takes_only_known_reasons(api):
+    assert "acknowledge takes" in json.loads(server.move_device_to_fleet("dan-qemu-3", "lab", acknowledge=["everything"], confirm=True))["error"]
+    assert not [r for r in api.seen if r.method == "PUT"]
+
+
+@pytest.mark.parametrize("answer", [httpx.Response(404, json={"msg": "Not found"}), httpx.Response(405, json={"msg": "Method not allowed"})])
+def test_move_preview_on_a_backend_without_it_says_so_and_sends_nothing(api, answer):
+    api.on("GET", f"/devices/{DEV}/fleet/preview", answer)
+
+    out = json.loads(server.move_device_to_fleet("dan-qemu-3", "lab"))
+
+    assert not api.violations and not _moves(api)
+    assert out["preview"]["move"] is None and "cannot preview a fleet move" in out["preview"]["move_preview_unavailable"]
+    assert any(w.startswith("No move preview") for w in out["warnings"]) and "could not be previewed" in out["summary"]
+    assert "acknowledge" not in out["next"]["arguments"]

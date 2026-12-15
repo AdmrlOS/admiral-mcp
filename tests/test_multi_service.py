@@ -397,7 +397,7 @@ def test_get_device_logs_service_filter_fetches_deep_and_filters(monkeypatch):
 
     out = j(server.get_device_logs("n", service="web", limit=2))
 
-    assert captured["limit"] == 1000
+    assert captured["limit"] == 2 and captured["services"] == ["web"]
     assert [e["message"] for e in out["logs"]] == ["web 3", "web 1"]
     assert out["query"]["service"] == "web"
     assert out["page"]["has_more"] is True and out["page"]["next_before"].startswith("2026-11-04T01:02:59")  # just older than the oldest kept line
@@ -834,3 +834,151 @@ def test_state_summary_lists_services_for_a_set_and_is_unchanged_otherwise():
     ]
     legacy = summarise_state({"workload": {"state": "RUNNING", "image": "a:1"}, "runtime": {"failureCount": 0}})
     assert "services" not in legacy and legacy["workload"] == {"state": "RUNNING", "image": "a:1"}
+
+
+# ------------------------------------------------- strict version-2 bodies ---
+
+# The keys the backend's strict version-2 decoder accepts (compose.ConfigurationSpec and Service json tags).
+V2_TOP_KEYS = {"version", "desiredState", "network", "services", "volumes", "edgewire", "options", "signaturePolicy", "configs"}
+V2_SERVICE_KEYS = {
+    "image", "command", "environment", "ports", "mounts", "volumes", "registryCredentialId", "resources", "dependsOn", "restart",
+    "healthcheck", "secrets", "tty", "readOnlyRoot", "ephemeralRoot", "args", "user", "groupAdd", "workingDir", "processDefaults",
+    "hostname", "aliases", "extraHosts", "dns", "labels", "restartMaxAttempts", "privileged", "capAdd", "capDrop", "devices",
+    "ulimits", "sysctls", "shmSize", "ipc", "stopSignal", "stopGracePeriod", "init", "configs", "systemd",
+}
+
+
+def assert_strict_v2(body_spec: dict[str, Any]) -> None:
+    assert set(body_spec) <= V2_TOP_KEYS, sorted(set(body_spec) - V2_TOP_KEYS)
+    for name, service in body_spec["services"].items():
+        assert set(service) <= V2_SERVICE_KEYS, (name, sorted(set(service) - V2_SERVICE_KEYS))
+        assert all(isinstance(v, str) for v in service["environment"].values())
+
+
+# The shape older tool output showed for a configuration created from an image: the version-2 spec plus
+# empty version-1 top-level collections. Copied back into an edit they made the backend answer 400.
+def residue_spec() -> dict[str, Any]:
+    return {**v2({"app": svc(image="docker.io/library/alpine:3.24")}, network={"mode": "bridge"}), "command": [], "mounts": [], "ports": [], "environment": {}}
+
+
+def test_create_configuration_services_only_spec_with_env_alias(api):
+    """The docs call: a version-2 services-only spec, service env given as env (the tool argument's name)."""
+    _created(api, v2({"bench": svc(image="docker.io/library/alpine:3.24")}))
+    given = {"version": 2, "services": {"bench": {"image": "docker.io/library/alpine:3.24", "command": ["sh", "-c", "echo hi"], "env": {"N": 3, "ON": True}, "restart": "no"}}}
+
+    out = j(server.create_configuration("bench", spec=given))
+
+    sent = bodies(api, "POST", "/configurations")[0]["spec"]
+    assert_strict_v2(sent)
+    assert sent["services"]["bench"]["environment"] == {"N": "3", "ON": "true"} and sent["services"]["bench"]["restart"] == "no"
+    assert out["confirmed"] is True and "error" not in out
+    with pytest.raises(ValueError, match="both env and environment"):
+        ops.norm_spec({"version": 2, "services": {"a": {"image": "x", "env": {"A": "1"}, "environment": {"B": "2"}}}})
+
+
+def test_edit_merge_patch_over_a_read_back_with_legacy_residue_sends_a_strict_v2_body(api):
+    api.on("GET", f"/configurations/{CONFIG}", ok(cfg(1)))
+    api.on("GET", f"/configurations/{CONFIG}/details", details(1, residue_spec()))
+    api.on("GET", "/fleets", page([]))
+    api.on("PUT", f"/configurations/{CONFIG}/spec", ok({"id": CONFIG, "latest_version": 2}))
+
+    patch = {"services": {"app": {"command": ["sh", "-c", "exit 0"], "environment": {"EXIT": "0"}, "restart": "no"}}}
+    j(server.edit_configuration(CONFIG, change_reason="r", merge_patch=patch, confirm=True))
+
+    sent = bodies(api, "PUT", "/spec")[0]["spec"]
+    assert_strict_v2(sent)
+    assert sent["services"]["app"]["command"] == ["sh", "-c", "exit 0"] and sent["network"] == {"mode": "bridge"}
+
+
+def test_edit_full_replacement_sends_a_strict_v2_body_even_with_copied_residue(api):
+    api.on("GET", f"/configurations/{CONFIG}", ok(cfg(1)))
+    api.on("GET", f"/configurations/{CONFIG}/details", details(1, residue_spec()))
+    api.on("GET", "/fleets", page([]))
+    api.on("PUT", f"/configurations/{CONFIG}/spec", ok({"id": CONFIG, "latest_version": 2}))
+    clean = {"version": 2, "desiredState": "RUNNING", "network": {"mode": "bridge"}, "services": {"app": {"image": "docker.io/library/alpine:3.24", "command": ["true"], "environment": {"EXIT": "0"}, "restart": "no", "secrets": ["*"]}}}
+
+    j(server.edit_configuration(CONFIG, change_reason="r", spec=clean, confirm=True))
+    j(server.edit_configuration(CONFIG, change_reason="r", spec={**clean, "command": [], "environment": {}}, confirm=True))
+
+    sent = bodies(api, "PUT", "/spec")
+    assert len(sent) == 2
+    for body in sent:
+        assert_strict_v2(body["spec"])
+
+
+def test_edit_refuses_non_empty_top_level_legacy_keys_and_sends_nothing(api):
+    api.on("GET", f"/configurations/{CONFIG}", ok(cfg(1)))
+    api.on("GET", f"/configurations/{CONFIG}/details", details(1, residue_spec()))
+    api.on("GET", "/fleets", page([]))
+    out = j(server.edit_configuration(CONFIG, change_reason="r", spec={"version": 2, "services": {"app": {"image": "a"}}, "command": ["x"]}, confirm=True))
+    assert "top-level command next to services" in out["error"]
+    assert not [r for r in api.seen if r.method == "PUT"]
+
+
+# ------------------------------------------------- server-side service logs ---
+
+
+def _ndjson(*rows: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(200, text="\n".join(json.dumps(r) for r in rows) + "\n", headers={"Content-Type": "application/x-ndjson"})
+
+
+def _logs_client(api: FakeAPI) -> AdmiralClient:
+    return AdmiralClient(settings=Settings(api_base="https://api.test/v1", token_id="tok", secret_key="sec", org_id="org-1"), transport=httpx.MockTransport(api))
+
+
+def test_fetch_logs_service_uses_the_telemetry_filter_and_last():
+    api = FakeAPI()
+    api.on("GET", "/telemetry/logs/query", _ndjson(
+        {"_time": "2026-11-04T01:01:00Z", "_msg": "web 1", "source": "workload.default-web.stdout", "level": "info"},
+        {"_time": "2026-11-04T01:02:00Z", "_msg": "web 2", "source": "workload.default-web.stderr", "level": "error"},
+    ))
+
+    out = _logs_client(api).fetch_logs(device_id=DEV, start="2026-11-04T00:00:00Z", end="2026-11-04T02:00:00Z", limit=2, services=["web"])
+
+    req = api.only()
+    assert req.url.params.get_list("service") == ["web"] and req.url.params["last"] == "2" and req.url.params["scope_device_id"] == DEV
+    assert "query" not in req.url.params  # an older backend then answers 400 (the logs engine wants a query) instead of unfiltered rows
+    assert [e["message"] for e in out["logs"]] == ["web 2", "web 1"] and out["logs"][0]["timestamp"] == "2026-11-04T01:02:00Z"
+    assert out["source"] == "telemetry" and out["service_filter"] == "server" and out["has_more"] is True
+
+
+@pytest.mark.parametrize("answer", [
+    httpx.Response(400, json={"msg": "missing query"}),
+    httpx.Response(404, json={"msg": "not found"}),
+    _ndjson({"_time": "2026-11-04T01:01:00Z", "_msg": "db", "source": "workload.default-db.stdout"}),  # filter ignored
+])
+def test_fetch_logs_service_falls_back_to_the_legacy_path_and_reads_deep(answer):
+    api = FakeAPI()
+    api.on("GET", "/telemetry/logs/query", answer)
+    api.on("POST", "/metrics/logs/query", ok({"logs": [], "has_more": False}))
+
+    out = _logs_client(api).fetch_logs(device_id=DEV, start="a", end="b", limit=5, services=["web"])
+
+    assert [r.url.path for r in api.seen] == ["/v1/telemetry/logs/query", "/v1/metrics/logs/query"]
+    assert json.loads(api.seen[1].content)["limit"] == 1000
+    assert out["source"] == "query" and out["service_filter"] == "client" and out["query_error"].startswith("service filter:")
+
+
+def test_fetch_logs_with_search_or_without_service_never_calls_telemetry():
+    api = FakeAPI()
+    api.on("POST", "/metrics/logs/query", ok({"logs": [], "has_more": False}))
+    client = _logs_client(api)
+    client.fetch_logs(device_id=DEV, start="a", end="b", limit=5, services=["web"], search="boom")
+    client.fetch_logs(device_id=DEV, start="a", end="b", limit=5)
+    assert [r.url.path for r in api.seen] == ["/v1/metrics/logs/query"] * 2
+    assert [json.loads(r.content)["limit"] for r in api.seen] == [1000, 5]
+    assert "service_filter" not in client.fetch_logs(device_id=DEV, start="a", end="b")
+
+
+def test_explain_workload_failure_adds_server_filtered_service_lines(monkeypatch):
+    noisy = [{"timestamp": "2026-10-07T23:59:00Z", "level": "info", "source": "kernel", "message": "noise"}]
+    api = build_api(state=set_state(), logs=noisy)
+    api.on("GET", "/telemetry/logs/query", _ndjson({"_time": "2026-10-07T23:50:00Z", "_msg": "panic: db gone", "source": "workload.default-web.stderr", "level": "error"}))
+    ts_install(monkeypatch, api)
+
+    out = run(server.explain_workload_failure, "kiosk-7")
+
+    web = {s["name"]: s for s in out["workload"]["services"]}["web"]
+    assert [e["message"] for e in web["log_excerpts"]] == ["panic: db gone"]
+    tele = [r for r in api.seen if r.url.path.endswith("/telemetry/logs/query")]
+    assert len(tele) == 1 and set(tele[0].url.params.get_list("service")) == {"web", "db"}

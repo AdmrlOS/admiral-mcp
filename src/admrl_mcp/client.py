@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta
 import httpx
 
 from .config import AUTH_BEARER, ConfigError, Settings, require_settings
+from .workloadset import log_matches_service
 
 
 class AdmiralAPIError(RuntimeError):
@@ -773,6 +775,32 @@ class AdmiralClient:
         body = {k: v for k, v in body.items() if v is not None and v != ""}
         return self.post("metrics/logs/query", org_id=org_id, json=body)
 
+    def service_logs(
+        self, *, device_id: str, services: list[str], org_id: str | None = None, start: str, end: str, last: int
+    ) -> list[dict[str, Any]]:
+        """The newest ``last`` output lines of these workload services, newest first (GET /telemetry/logs/query).
+
+        No LogsQL is sent: the backend builds the filter from service= and last=. A backend without those
+        args answers 400 (the logs engine wants a query), which callers treat as "not supported".
+        """
+        params = {"scope_device_id": device_id, "start": start, "end": end, "last": str(last), "service": list(services)}
+        response = self.raw_request("GET", "telemetry/logs/query", org_id=org_id, params=params, headers={"Accept": "application/x-ndjson"})
+        rows: list[dict[str, Any]] = []
+        for line in response.text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                rows.append({**{k: v for k, v in rec.items() if k not in ("_time", "_msg")}, "timestamp": rec.get("_time"), "message": rec.get("_msg")})
+        if any(not any(log_matches_service(r, name) for name in services) for r in rows):
+            # The backend ignored service= (an older deployment): its rows cannot be trusted as filtered.
+            raise AdmiralAPIError(400, "the logs endpoint ignored the service filter")
+        return list(reversed(rows))
+
     def fetch_logs(
         self,
         *,
@@ -784,12 +812,27 @@ class AdmiralClient:
         source: str | None = None,
         search: str | None = None,
         limit: int = 200,
+        services: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Historical logs. Prefer VictoriaLogs query; PAT often 403s that path."""
+        """Historical logs. Prefer VictoriaLogs query; PAT often 403s that path.
+
+        With ``services`` (and no level/source/search) the newest ``limit`` lines of those workload services
+        come filtered server-side (source ``telemetry``). Backends without that answer 400 (or 404/402/403);
+        on any error the legacy paths are read up to 1000 lines deep and ``service_filter`` is ``client`` (the caller
+        filters with ``workloadset.log_matches_service``).
+        """
         query_error: str | None = None
         used = "query"
         payload: Any = None
         cap = min(max(limit, 1), 1000)
+        if services and not (level or source or search):
+            try:
+                rows = self.service_logs(device_id=device_id, services=services, org_id=org_id, start=start, end=end, last=cap)
+                return {"logs": rows, "has_more": len(rows) >= cap, "source": "telemetry", "query_error": None, "service_filter": "server"}
+            except AdmiralAPIError as exc:  # any failure: the legacy path below is the previous behaviour
+                query_error = f"service filter: {exc}"
+        if services:
+            cap = 1000
         try:
             payload = self.query_logs(
                 org_id=org_id,
@@ -804,7 +847,7 @@ class AdmiralClient:
         except AdmiralAPIError as exc:
             if exc.status not in (401, 403, 404):
                 raise
-            query_error = str(exc)
+            query_error = "; ".join(e for e in (query_error, str(exc)) if e)
             used = "device_logs"
             payload = self.get_device_logs(
                 device_id,
@@ -828,12 +871,10 @@ class AdmiralClient:
             has_more = bool(payload.get("has_more") or payload.get("hasMore"))
         if len(entries) > len(newest):
             has_more = True
-        return {
-            "logs": newest,
-            "has_more": has_more,
-            "source": used,
-            "query_error": query_error,
-        }
+        out: dict[str, Any] = {"logs": newest, "has_more": has_more, "source": used, "query_error": query_error}
+        if services:
+            out["service_filter"] = "client"
+        return out
 
     def get_fleet_health(self, fleet_id: str, *, org_id: str | None = None) -> Any:
         return self.get(f"fleets/{fleet_id}/health", org_id=org_id)
