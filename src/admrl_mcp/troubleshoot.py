@@ -706,7 +706,7 @@ def probe_items(report: dict[str, Any] | None) -> list[dict[str, Any]]:
 # them), path_verdict, iface_errors[_<ifname>].
 _PATH_KEY_RE = re.compile(r"^(?:network\.)?(?:loss_[a-z0-9_]+|hop_\d+|path_verdict|iface_errors(?:_\S+)?)$", re.I)
 
-#: What to do per backend networkVerdict.code (admiral src/services/networkverdict).
+#: What to do per backend networkVerdict.code.
 _PATH_STEPS: dict[str, list[str]] = {
     "local_link": [
         "Check the local link first: reseat or swap the Ethernet cable, try another switch port, or improve the Wi-Fi signal (move the access point closer or use Ethernet).",
