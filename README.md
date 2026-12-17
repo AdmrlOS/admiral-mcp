@@ -10,6 +10,19 @@ Natural questions this is built for:
 
 It is **not** a 1:1 dump of the swagger file. Tools resolve devices by name, tag, notes, IP, or UUID, then call the real Admiral API.
 
+## Claude Code plugin
+
+This repository is also a Claude Code plugin marketplace. The `admiral` plugin
+(`plugins/admiral/`) runs this server with `uvx` and adds a skill for diagnosing devices and
+rolling out changes safely:
+
+```
+/plugin marketplace add AdmrlOS/admiral-mcp
+/plugin install admiral@admiral
+```
+
+Export `ADMRL_API_TOKEN_ID` and `ADMRL_API_SECRET_KEY` (see Auth below) before starting Claude Code.
+
 ## Auth
 
 PAT only (for now):

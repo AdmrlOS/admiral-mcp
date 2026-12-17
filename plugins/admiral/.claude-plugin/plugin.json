@@ -1,0 +1,28 @@
+{
+  "name": "admiral",
+  "version": "1.0.0",
+  "description": "Operate an Admiral robot and edge device fleet from Claude: find devices, read logs and metrics, diagnose failures, edit configurations and run canary rollouts, with a preview and explicit confirmation before any change.",
+  "author": {
+    "name": "Admiral Operations",
+    "email": "support@admrl.co",
+    "url": "https://admrl.co"
+  },
+  "homepage": "https://docs.admrl.co",
+  "repository": "https://github.com/AdmrlOS/admiral-mcp",
+  "icon": ".claude-plugin/icon.png",
+  "network": {
+    "hosts": ["api.admrl.co", "github.com", "pypi.org", "files.pythonhosted.org"]
+  },
+  "keywords": [
+    "admiral",
+    "robotics",
+    "fleet",
+    "iot",
+    "edge",
+    "ota",
+    "devices",
+    "mcp",
+    "ros2",
+    "jetson"
+  ]
+}

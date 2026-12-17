@@ -1,0 +1,43 @@
+{
+  "name": "admiral",
+  "owner": {
+    "name": "Admiral Operations",
+    "email": "support@admrl.co"
+  },
+  "metadata": {
+    "description": "Claude Code plugins for Admiral, the managed Linux OS and fleet platform for robots and edge devices.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "admiral",
+      "source": "./plugins/admiral",
+      "description": "Operate an Admiral robot and edge device fleet from Claude: find devices, read logs and metrics, diagnose failures, edit configurations and run canary rollouts, with a preview and explicit confirmation before any change.",
+      "version": "1.0.0",
+      "author": {
+        "name": "Admiral Operations",
+        "email": "support@admrl.co"
+      },
+      "homepage": "https://admrl.co",
+      "repository": "https://github.com/AdmrlOS/admiral-mcp",
+      "category": "devops",
+      "keywords": [
+        "admiral",
+        "robotics",
+        "fleet",
+        "iot",
+        "edge",
+        "ota",
+        "devices",
+        "mcp",
+        "ros2",
+        "jetson"
+      ],
+      "tags": [
+        "robotics",
+        "fleet-management",
+        "edge"
+      ]
+    }
+  ]
+}

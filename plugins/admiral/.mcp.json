@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "admiral": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/AdmrlOS/admiral-mcp",
+        "admrl-mcp"
+      ],
+      "env": {
+        "ADMRL_API_TOKEN_ID": "${ADMRL_API_TOKEN_ID:-}",
+        "ADMRL_API_SECRET_KEY": "${ADMRL_API_SECRET_KEY:-}",
+        "ADMRL_ORG_ID": "${ADMRL_ORG_ID:-}"
+      }
+    }
+  }
+}
