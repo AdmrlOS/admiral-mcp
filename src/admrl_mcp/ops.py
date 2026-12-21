@@ -18,7 +18,8 @@ from typing import Any
 
 # Environment variables whose names look like credentials are masked in tool output (the real
 # values still travel to the API when an edit is applied).
-SECRET_KEY_RE = re.compile(r"(pass(word|wd)?|secret|token|api[_-]?key|private[_-]?key|credential|auth)", re.IGNORECASE)
+# Also any name ending in KEY (DOOR_KEY, AES_KEY) and SCBK (an OSDP reader's secure channel base key).
+SECRET_KEY_RE = re.compile(r"(pass(word|wd)?|secret|token|api[_-]?key|private[_-]?key|credential|auth|scbk|key$)", re.IGNORECASE)
 MASK = "***"
 
 _COLLECTIONS_LIST = ("command", "mounts", "ports")

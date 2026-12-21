@@ -3293,6 +3293,10 @@ def _spec_from_args(
             svc["command"] = list(command)
         if ports:
             svc["ports"] = _parse_ports(ports)
+        # Every secret file, as a version-1 configuration and the dashboard's new service do. norm_spec
+        # below would otherwise send secrets [], which leaves the set without a single-service form, so
+        # older agents and microcontrollers could not run it.
+        svc["secrets"] = ["*"]
         built = {"version": 2, "services": {"app": svc}}
         if desired_state:
             built["desiredState"] = desired_state

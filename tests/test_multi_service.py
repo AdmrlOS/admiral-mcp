@@ -86,6 +86,10 @@ def test_mask_spec_masks_every_service_environment():
     masked = ops.mask_spec(v2(two_services()))
     assert masked["services"]["web"]["environment"] == {"DB_HOST": "db", "SESSION_TOKEN": ops.MASK}
     assert ops.mask_spec(legacy_spec())["environment"]["API_TOKEN"] == ops.MASK
+    for name in ("DOOR_SCBK", "AES_KEY", "door_key"):
+        assert ops.is_secret_key(name), name
+    for name in ("KEYBOARD", "MONKEY_MODE", "DOOR_RELAY"):
+        assert not ops.is_secret_key(name), name
 
 
 def test_spec_diff_flattens_services_and_masks_service_secrets():
@@ -447,6 +451,7 @@ def test_spec_from_args_builds_a_one_service_app_set():
     assert app["image"] == "web:1" and app["environment"] == {"A": "1"} and app["command"] == ["run"]
     assert app["ports"] == [{"port": 8080, "protocol": "udp"}, {"port": 80, "protocol": "tcp"}, {"port": 443, "protocol": "tcp", "hostPort": 8443}]
     assert "image" not in built and "environment" not in built and "ports" not in built
+    assert app["secrets"] == ["*"]  # the single-service form older agents and microcontrollers run
 
 
 def test_spec_from_args_validation():
