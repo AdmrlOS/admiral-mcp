@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from admrl_mcp import server
+from admrl_mcp import refusals, server
 
 
 def _patch_resolution(monkeypatch):
@@ -89,3 +89,33 @@ def test_change_workload_status_ambiguous_device_never_sends(monkeypatch):
     out = json.loads(server.change_workload_status("twin", action="stop", confirm=True))
     assert out.get("match") is None
     assert len(out["candidates"]) == 2
+
+
+def test_change_workload_status_force_is_sent_only_when_asked(monkeypatch):
+    sent: list[dict] = []
+
+    class StubClient:
+        def workload_command(self, device_id, **kw):
+            sent.append(kw)
+            return {"success": True}
+
+        def get_device_workload(self, *a, **k):
+            return {}
+
+    monkeypatch.setattr(server, "get_client", lambda: StubClient())
+    _patch_resolution(monkeypatch)
+    server.change_workload_status("dotmatrixboi", action="restart", confirm=True)
+    preview = json.loads(server.change_workload_status("dotmatrixboi", action="restart", force=True))
+    server.change_workload_status("dotmatrixboi", action="restart", force=True, confirm=True)
+    assert "force" not in sent[0] and sent[1]["force"] is True and len(sent) == 2
+    assert '"force": true' in json.dumps(preview)
+
+
+def test_update_hold_refusal_names_who_holds():
+    for body in (
+        {"error": "device_update_held", "detail": "nav: mission 12"},
+        {"code": 409, "data": {"error": "device_update_held", "detail": "nav: mission 12"}},
+    ):
+        out = refusals.describe(body)
+        assert out["held_by"] == "nav: mission 12" and out["nothing_changed"] is True
+        assert "Re-read" not in out["hint"]

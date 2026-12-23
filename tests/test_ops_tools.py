@@ -1166,8 +1166,10 @@ def test_create_rollout_other_types(api):
     posted = bodies(api, "POST", "/rollouts")
     assert posted[0] == {"name": f"reboot → {FLEET}", "type": "reboot", "fleet_ids": [FLEET], "reboot_spec": {"force": True}}
     assert posted[1]["restart_workload_spec"] == {"container_target": "default"} and posted[1]["strategy"] == {"canary": 0}
-    assert posted[2]["system_update_spec"] == {"final_action": "restart", "version_ids": ["33333333-4444-5555-6666-777777777777"]} and posted[2]["name"] == "os"
+    assert posted[2]["system_update_spec"] == {"final_action": "restart_init", "version_ids": ["33333333-4444-5555-6666-777777777777"]} and posted[2]["name"] == "os"
     assert posted[3]["system_update_spec"] == {"final_action": "reboot", "use_current_versions": True}
+    j(server.create_rollout(FLEET, type="system_update", use_fleet_policy=True, final_action="restart_init", confirm=True))
+    assert bodies(api, "POST", "/rollouts")[5]["system_update_spec"]["final_action"] == "restart_init"
     assert "reboot_spec" not in posted[4] and "config_spec" not in posted[4]
 
 

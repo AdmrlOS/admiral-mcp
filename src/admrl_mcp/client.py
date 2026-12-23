@@ -1083,7 +1083,7 @@ class AdmiralClient:
     WORKLOAD_ACTIONS = ("start", "stop", "restart", "recreate")
 
     def workload_command(
-        self, device_id: str, *, action: str, service: str | None = None, org_id: str | None = None
+        self, device_id: str, *, action: str, service: str | None = None, force: bool = False, org_id: str | None = None
     ) -> Any:
         normalised = (action or "").strip().lower()
         if normalised not in self.WORKLOAD_ACTIONS:
@@ -1094,6 +1094,8 @@ class AdmiralClient:
         if service:
             # Empty/omitted = the whole set (and the only service of a single-service set).
             body["service"] = service
+        if force:
+            body["force"] = True
         # The edge executes the command synchronously under the handler's 60s
         # budget — the 30s default read timeout would cut slow edges off first.
         return self.put(

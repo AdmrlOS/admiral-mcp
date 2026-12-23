@@ -15,7 +15,9 @@ BASE_VERSION_CONFLICT = "base_version_conflict"
 BASE_VERSION_REQUIRED = "base_version_required"
 EXPORT_UNSUPPORTED = "compose_export_unsupported"
 
-CODES = (HOST_ACCESS, UNSUPPORTED_BY_AGENT, BASE_VERSION_CONFLICT, BASE_VERSION_REQUIRED, EXPORT_UNSUPPORTED)
+UPDATE_HELD = "device_update_held"
+
+CODES = (HOST_ACCESS, UNSUPPORTED_BY_AGENT, BASE_VERSION_CONFLICT, BASE_VERSION_REQUIRED, EXPORT_UNSUPPORTED, UPDATE_HELD)
 
 _MAX_LISTED = 10
 
@@ -131,6 +133,21 @@ def _export_unsupported(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _update_held(body: Any) -> dict[str, Any]:
+    held_by = _data(body).get("detail") or body.get("detail")
+    return {
+        "refusal": UPDATE_HELD,
+        "held_by": held_by,
+        "nothing_changed": True,
+        "hint": (
+            "A service on the device is holding updates and restarts because it must not be interrupted now "
+            "(held_by: the service and its reason). Tell the user what it is doing and wait for it to finish. "
+            "Overriding the hold interrupts it: change_workload_status takes force=true for that, only when the user "
+            "explicitly asks for it; a reboot is forced from the dashboard."
+        ),
+    }
+
+
 def describe(body: Any) -> dict[str, Any] | None:
     """Structured, readable detail for a known refusal body, else ``None``."""
     code = error_code(body)
@@ -145,6 +162,8 @@ def describe(body: Any) -> dict[str, Any] | None:
         return _base_conflict(data)
     if code == BASE_VERSION_REQUIRED:
         return _base_required()
+    if code == UPDATE_HELD:
+        return _update_held(body)
     return _export_unsupported(data)
 
 

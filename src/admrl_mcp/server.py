@@ -1783,6 +1783,8 @@ def rollback_device(
         "Resolves the device first (ambiguous names return candidates and send nothing). "
         "start/stop toggle the current workload; restart relaunches the same image; "
         "recreate tears down the workload bundle and rebuilds it from the current configuration. "
+        "A device whose workload is holding updates (a robot on a mission) refuses stop, restart and recreate and says "
+        "why; force=true overrides that and interrupts it: only when the user explicitly asks. "
         "Destructive — without confirm=true it only previews; confirm after the user explicitly agrees. "
         "The result is the edge's acknowledgement, not steady state: confirm with "
         "get_device_workload afterwards. Runtime-only: the configuration still points at the "
@@ -1795,6 +1797,7 @@ def change_workload_status(
     action: str,
     service: str | None = None,
     organization_id: str | None = None,
+    force: bool = False,
     confirm: bool = False,
 ) -> str:
     try:
@@ -1821,25 +1824,22 @@ def change_workload_status(
             return _gate(
                 confirm,
                 "change_workload_status",
-                f"{normalised} {scope} on {who}. " + ("That service is" if target else "It is") + " interrupted while the device applies the command.",
+                f"{normalised} {scope} on {who}. " + ("That service is" if target else "It is") + " interrupted while the device applies the command."
+                + (" force=true: this happens even if the workload is holding updates." if force else ""),
                 action={
                     "device": found["match"],
                     "workload_action": normalised,
                     **({"service": target} if target else {}),
                     "changes": f"the running {'service' if target else 'workload'}",
                 },
-                args={"device": found["match"]["id"], "action": normalised, "service": target},
+                args={"device": found["match"]["id"], "action": normalised, "service": target, **({"force": True} if force else {})},
                 org_id=found["organization_id"],
                 preview={"workload_now": now},
             ) or ""
-        if target:
-            result = get_client().workload_command(
-                found["match"]["id"], action=normalised, service=target, org_id=found["organization_id"]
-            )
-        else:
-            result = get_client().workload_command(
-                found["match"]["id"], action=normalised, org_id=found["organization_id"]
-            )
+        options: dict[str, Any] = {**({"service": target} if target else {}), **({"force": True} if force else {})}
+        result = get_client().workload_command(
+            found["match"]["id"], action=normalised, org_id=found["organization_id"], **options
+        )
         return _dumps(
             {
                 "device": found["match"],
@@ -2541,7 +2541,7 @@ def _pick_by_name(rows: list[dict[str, Any]], name: str, what: str) -> dict[str,
         "to boot, and the version left is not reinstalled until a forced update; devices with nothing to roll back fail with the "
         "device's refusal reason) and 'system_update' (OS update: use_fleet_policy=true resolves each "
         "device's image from its fleet's update policy (follow/ring), or version_ids [UUID]; use_current_versions is a legacy alias of "
-        "use_fleet_policy; final_action reboot|none|restart). strategy (all optional; server defaults canary 1, "
+        "use_fleet_policy; final_action reboot|none|restart_init (restarts only the agent; for agent updates)). strategy (all optional; server defaults canary 1, "
         "maxInFlight 50, maxUnavailable 2, failureThreshold 0.1, progressDeadline 30m): {canary, maxInFlight, "
         "maxUnavailable, failureThreshold (0-1 of admitted), progressDeadline (\"30m\" or seconds)}. Devices are admitted "
         "only while online, canary first, then a window of maxInFlight; the rollout pauses on the failure budget and "
@@ -5497,8 +5497,10 @@ def _type_spec(
         if (use_fleet_policy or use_current_versions) and ids:
             raise ValueError("Pass version_ids or use_fleet_policy, not both.")
         action = (final_action or "reboot").strip().lower()
-        if action not in ("reboot", "none", "restart"):
-            raise ValueError("final_action must be reboot, none or restart.")
+        if action == "restart":  # its name here before; devices know only restart_init
+            action = "restart_init"
+        if action not in ("reboot", "none", "restart_init"):
+            raise ValueError("final_action must be reboot, none or restart_init.")
         for vid in ids:
             if not is_uuid(vid):
                 raise ValueError(f"version_ids must be UUIDs; got {vid!r}.")
