@@ -135,7 +135,7 @@ Tests enforce the rule for every registered tool, and `register_extension` rejec
 | `set_device_configuration_override`, `clear_device_configuration_override` | Per-device override layered over the fleet configuration |
 | `list_rollouts` | Compact rollout rows, filter by fleet/status/type |
 | `preview_rollout` | Read-only plan: current vs target per fleet, spec diff, device impact, strategy, warnings, and the exact `create_rollout` call |
-| `create_rollout` | `config` (default), `reboot`, `restart_workload`, `system_update` or `rollback` (`component=system\|agent`, optional `to_version`) over one or more fleets |
+| `create_rollout` | `config` (default), `reboot`, `restart_workload`, `system_update` or `rollback` (`component=system\|agent`, optional `to_version`) over one or more fleets. `strategy.soak` keeps the canary running before the rest follow; `strategy.gates` are alert rules that must stay quiet on it |
 | `get_rollout`, `list_rollout_devices`, `rollout_control`, `watch_rollout` | Inspect, pause/resume/cancel/rollback, and follow a rollout |
 
 ### Network, fleet policies, alerting, credentials, secret files

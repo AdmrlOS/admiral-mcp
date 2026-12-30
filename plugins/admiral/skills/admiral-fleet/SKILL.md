@@ -51,6 +51,8 @@ request.
 For a fleet with running devices, ship a change as a rollout, not a direct assignment:
 `edit_configuration` (new version, needs `change_reason`) -> `preview_rollout` -> `create_rollout`,
 then follow it with `get_rollout`. A rollout pauses itself when its failure budget is spent;
+to verify a release on the canary first, give `strategy` a `soak` and alert rule ids as `gates`
+(`gate_failed` means one fired: read `gateResults`, fix, and create a new rollout, or resume to accept it);
 `rollout_control` pauses, resumes, cancels or rolls back.
 
 ## Docs

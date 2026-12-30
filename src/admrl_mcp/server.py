@@ -2491,6 +2491,10 @@ _STRATEGY_KEYS = {
     "failure_threshold": "failureThreshold",
     "progressdeadline": "progressDeadline",
     "progress_deadline": "progressDeadline",
+    "soak": "soak",
+    "gates": "gates",
+    "ongatefailure": "onGateFailure",
+    "on_gate_failure": "onGateFailure",
 }
 
 
@@ -2505,6 +2509,28 @@ def _normalise_strategy(strategy: dict[str, Any] | None) -> dict[str, Any] | Non
         if value is not None:
             out[canonical] = value
     return out or None
+
+
+def _impact_body(fleet_ids: list[str], kind: str, strategy: dict[str, Any] | None) -> dict[str, Any]:
+    """The strategy goes along only when it has something to check."""
+    body: dict[str, Any] = {"fleet_ids": fleet_ids, "type": kind}
+    if strategy and strategy.get("gates"):
+        body["strategy"] = strategy
+    return body
+
+
+def _gate_warnings(impact: Any) -> tuple[list[str], bool]:
+    """What the impact answer says about the strategy's gates, and whether the server would refuse one."""
+    out: list[str] = []
+    refused = False
+    for g in (impact.get("gates") if isinstance(impact, dict) else None) or []:
+        name = g.get("name") or g.get("ruleId")
+        if g.get("error"):
+            refused = True
+            out.append(f"Gate {name} would be refused: {g['error']}")
+        if g.get("warning"):
+            out.append(f"Gate {name}: {g['warning']}")
+    return out, refused
 
 
 def _items(payload: Any) -> list[dict[str, Any]]:
@@ -2543,7 +2569,11 @@ def _pick_by_name(rows: list[dict[str, Any]], name: str, what: str) -> dict[str,
         "device's image from its fleet's update policy (follow/ring), or version_ids [UUID]; use_current_versions is a legacy alias of "
         "use_fleet_policy; final_action reboot|none|restart_init (restarts only the agent; for agent updates)). strategy (all optional; server defaults canary 1, "
         "maxInFlight 50, maxUnavailable 2, failureThreshold 0.1, progressDeadline 30m): {canary, maxInFlight, "
-        "maxUnavailable, failureThreshold (0-1 of admitted), progressDeadline (\"30m\" or seconds)}. Devices are admitted "
+        "maxUnavailable, failureThreshold (0-1 of admitted), progressDeadline (\"30m\" or seconds), soak, gates, onGateFailure}. "
+        "soak (\"15m\" or seconds, 1m-168h, default none) keeps the converged canary running that long before the rest follow. gates "
+        "(needs soak; up to 10 alert rule UUIDs from list_alert_rules) are watched on the canary during the soak: one that fires "
+        "pauses the rollout with pausedReason gate_failed (onGateFailure 'pause', the default) or, for config rollouts only, "
+        "rolls it back ('rollback'). Devices are admitted "
         "only while online, canary first, then a window of maxInFlight; the rollout pauses on the failure budget and "
         "stays in_progress until every target converges. A config rollout to the version a device already runs never "
         "converges: run preview_rollout first. Changes devices: without confirm=true it only returns the plan (fleets, device counts, impact); "
@@ -2634,7 +2664,7 @@ def create_rollout(
                  "devices": (d or {}).get("devices"), "online": (d or {}).get("online")}
                 for fid, d in zip(fleet_ids, details)
             ]
-            impact = _safe(lambda: client.post("rollouts/impact", org_id=org_id, json={"fleet_ids": fleet_ids, "type": kind}), [], "impact")
+            impact = _safe(lambda: client.post("rollouts/impact", org_id=org_id, json=_impact_body(fleet_ids, kind, strat)), [], "impact")
             total = sum(int(c["devices"] or 0) for c in counts)
             next_args: dict[str, Any] = {
                 "fleet": fleet_ids if len(fleet_ids) > 1 else fleet_ids[0],
@@ -2667,10 +2697,14 @@ def create_rollout(
                 args=next_args,
                 org_id=org_id,
                 preview={"request": body, "fleets": counts, "impact": impact},
-                warnings=["Run preview_rollout first for the spec diff and warnings (a config rollout to the version a device already runs never converges)."],
+                warnings=["Run preview_rollout first for the spec diff and warnings (a config rollout to the version a device already runs never converges).", *_gate_warnings(impact)[0]],
             ) or ""
         result = client.create_rollout(body, org_id=org_id)
-        return _dumps({"request": body, "rollout": result, "watch_with": "watch_rollout"})
+        out: dict[str, Any] = {"request": body, "rollout": result, "watch_with": "watch_rollout"}
+        kept = result.get("strategy") if isinstance(result, dict) else None
+        if strat and strat.get("soak") and not (kept or {}).get("soak"):
+            out["error"] = "This server does not support a soak: the rollout started without one and nothing watches the canary. Pause or cancel it with rollout_control."
+        return _dumps(out)
     except Exception as exc:
         return _err(exc)
 
@@ -2679,7 +2713,10 @@ def create_rollout(
     description=(
         "Rollout detail (GET /rollouts/{id}; needs View configurations or manage-rollouts, 403 otherwise): status (pending, scheduled, in_progress, paused, completed, failed, "
         "cancelled, rolled_back), pausedReason, strategy, counts {targets, admitted, inFlight, converged, failed, "
-        "stuck, pendingReconnect}, legacy stats, config/version and timings."
+        "stuck, pendingReconnect}, legacy stats, config/version and timings. With a soak also soakEndsAt and gateResults "
+        "[{ruleId, ruleName, deviceId, state, alertId, detail}], which lists only findings: firing (stopped the rollout), "
+        "already_firing (the alert was there before the canary updated; ignored), device_failed, device_not_ready and "
+        "not_evaluated (these hold the soak open), accepted (an operator resumed past it). pausedReason gate_failed: read them first."
     ),
     annotations=ToolAnnotations(readOnlyHint=True),
 )
@@ -2720,7 +2757,8 @@ def list_rollout_devices(
 @mcp.tool(
     description=(
         "Control a rollout: pause, resume, cancel or rollback (POST /rollouts/{id}/{action}, optional reason ≤ "
-        "500 chars). rollback reverts only admitted devices. Without confirm=true it only shows the rollout's state; "
+        "500 chars). rollback reverts only admitted devices. resume on a rollout paused with gate_failed accepts what gateResults "
+        "lists and lets the rest of the fleet follow. Without confirm=true it only shows the rollout's state; "
         "call again with confirm=true after the user agrees. Returns the signalled acknowledgement (202), not "
         "the new steady state — confirm with get_rollout or watch_rollout."
     ),
@@ -2773,6 +2811,7 @@ def watch_rollout(rollout_id: str, timeout_s: float = 120, organization_id: str 
         current = client.get_rollout(rid, org_id=org_id)
         current = current if isinstance(current, dict) else {}
         watch = RolloutWatch(initial_status=current.get("status"), initial_paused_reason=current.get("pausedReason"))
+        watch.soak_ends_at, watch.gate_results = current.get("soakEndsAt"), current.get("gateResults") or []
         watch.counts = current.get("counts")
         if watch.terminal:
             return _dumps({"rollout_id": rid, "stream": {"ended": "already_terminal", "elapsed_s": 0, "events": 0}, **watch.result()})
@@ -5579,7 +5618,8 @@ def list_rollouts(
         "(name/UUID or list) and, for type=config, the configuration and version ('latest' or an integer); shows per fleet "
         "the current vs target configuration/version, the spec diff, device counts (total/online/offline) and the "
         "POST /rollouts/impact result, the effective strategy (your overrides over the server defaults canary 1, "
-        "maxInFlight 50, maxUnavailable 2, failureThreshold 0.1, progressDeadline 30m), and warnings: target equals what "
+        "maxInFlight 50, maxUnavailable 2, failureThreshold 0.1, progressDeadline 30m; soak and gates as in create_rollout), and warnings: "
+        "a gate the server would refuse or that needs a longer soak, target equals what "
         "the fleet already runs (such a rollout never converges), offline devices (only admitted while online), unfinished "
         "rollouts on the same fleets, a deprecated/archived configuration, a signature policy in the spec, disruptive types. "
         "Ends with the exact create_rollout arguments. type: config (default), reboot, restart_workload, system_update "
@@ -5652,7 +5692,9 @@ def preview_rollout(
             return item
 
         plans = _parallel_map(per_fleet, fleet_rows)
-        impact = _safe(lambda: client.post("rollouts/impact", org_id=org_id, json={"fleet_ids": fleet_ids, "type": kind}), warnings, "impact")
+        impact = _safe(lambda: client.post("rollouts/impact", org_id=org_id, json=_impact_body(fleet_ids, kind, strat)), warnings, "impact")
+        gate_warnings, gate_refused = _gate_warnings(impact)
+        warnings += gate_warnings
         active = _safe(lambda: _active_rollouts(client, org_id, fleet_ids), warnings, "rollouts") or []
         total = sum(int(p["devices"]["total"] or 0) for p in plans)
         online = sum(int(p["devices"]["online"] or 0) for p in plans)
@@ -5712,7 +5754,7 @@ def preview_rollout(
                 "strategy": strat,
                 "active_rollouts": active,
                 "warnings": warnings,
-                "ready": not blocking and bool(total),
+                "ready": not blocking and not gate_refused and bool(total),
                 "create_rollout": {"tool": "create_rollout", "arguments": args},
             }
         )

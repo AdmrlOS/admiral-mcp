@@ -464,6 +464,15 @@ def test_create_rollout_resolves_names_latest_version_and_strategy(monkeypatch):
     assert out["rollout"]["id"] == ROLLOUT
 
 
+@pytest.mark.parametrize("kept, refused", [({"canary": 1, "soak": "15m0s"}, False), ({"canary": 1}, True)])
+def test_create_rollout_says_when_the_server_ignored_the_soak(monkeypatch, kept, refused):
+    api = FakeAPI()
+    api.on("POST", "/rollouts", httpx.Response(201, json=envelope({"id": ROLLOUT, "strategy": kept})))
+    install(monkeypatch, api)
+    out = json.loads(server.create_rollout(FLEET, CONFIG, 3, strategy={"soak": "15m"}, confirm=True))
+    assert ("does not support a soak" in out.get("error", "")) is refused
+
+
 def test_create_rollout_with_uuids_and_explicit_version_skips_lookups(monkeypatch):
     api = FakeAPI()
     api.on("POST", "/rollouts", httpx.Response(201, json=envelope({"id": ROLLOUT})))
@@ -531,7 +540,8 @@ def test_watch_rollout_until_terminal(monkeypatch):
                                                                            "bytesDone": 1, "bytesTotal": 4}, "at": "t1"}),
         ("device", {"deviceId": DEV, "phase": "converged", "progress": None, "at": "t2"}),
         ("rollout", {"rolloutId": ROLLOUT, "status": "paused", "pausedReason": "operator", "counts": {"targets": 2}, "at": "t3"}),
-        ("rollout", {"rolloutId": ROLLOUT, "status": "completed", "counts": {"targets": 2, "converged": 2}, "at": "t4"}),
+        ("rollout", {"rolloutId": ROLLOUT, "status": "completed", "counts": {"targets": 2, "converged": 2}, "at": "t4",
+                     "soakEndsAt": "t3", "gateResults": [{"ruleId": "r1", "state": "accepted"}]}),
         ("rollout", {"rolloutId": ROLLOUT, "status": "never-read", "counts": {}, "at": "t5"}),
     )
     api = FakeAPI()
@@ -550,6 +560,7 @@ def test_watch_rollout_until_terminal(monkeypatch):
     assert [(t["from"], t["to"]) for t in out["device_transitions"]] == [(None, "pulling_image"), ("pulling_image", "converged")]
     assert out["device_progress"][DEV]["pct"] == 25.0
     assert out["counts"]["converged"] == 2
+    assert out["soakEndsAt"] == "t3" and out["gateResults"] == [{"ruleId": "r1", "state": "accepted"}]
 
 
 def test_watch_rollout_already_terminal_skips_stream(monkeypatch):

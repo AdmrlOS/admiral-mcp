@@ -293,6 +293,8 @@ class RolloutWatch:
         self.device_phase: dict[str, str | None] = {}
         self.device_progress: dict[str, Any] = {}
         self.events: Counter[str] = Counter()
+        self.soak_ends_at: Any = None
+        self.gate_results: list[Any] = []
 
     @property
     def terminal(self) -> bool:
@@ -319,6 +321,8 @@ class RolloutWatch:
             self.status = status
             self.paused_reason = reason
             self.counts = payload.get("counts") or self.counts
+            self.soak_ends_at = payload.get("soakEndsAt") or self.soak_ends_at
+            self.gate_results = payload.get("gateResults") or []
             return self.terminal
         if event == "device":
             device_id = str(payload.get("deviceId") or "")
@@ -334,7 +338,9 @@ class RolloutWatch:
         return False
 
     def result(self) -> dict[str, Any]:
+        soak = {"soakEndsAt": self.soak_ends_at, "gateResults": self.gate_results} if self.soak_ends_at else {}
         return {
+            **soak,
             "status": self.status,
             "terminal": self.terminal,
             "pausedReason": self.paused_reason,

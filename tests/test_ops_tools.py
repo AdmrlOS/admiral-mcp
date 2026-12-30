@@ -1064,6 +1064,20 @@ def test_preview_rollout_config_is_read_only_and_ends_with_create_arguments(api)
     assert "Nothing was created" in out["summary"]
 
 
+def test_preview_rollout_checks_gates(api):
+    rule = "7f000000-0000-4000-8000-000000000001"
+    preview_api(api, impact={"total_devices": 4, "online_count": 4, "gates": [
+        {"ruleId": rule, "name": "High CPU", "warning": "needs a soak of at least 21m"},
+        {"ruleId": "gone", "error": "no such alert rule"}]})
+    out = j(server.preview_rollout(FLEET, CONFIG, strategy={"soak": "15m", "gates": [rule, "gone"], "on_gate_failure": "rollback"}))
+
+    sent = json.loads(next(r for r in api.seen if r.url.path.endswith("/impact")).content)["strategy"]
+    assert (sent["soak"], sent["gates"], sent["onGateFailure"]) == ("15m", [rule, "gone"], "rollback")
+    assert "Gate High CPU: needs a soak of at least 21m" in out["warnings"]
+    assert "Gate gone would be refused: no such alert rule" in out["warnings"]
+    assert out["ready"] is False
+
+
 def test_preview_rollout_flags_same_version_noop(api):
     preview_api(api, current_version=7)
     api.on("GET", f"/fleets/{FLEET}/configuration", fleet_cfg(CONFIG, "kiosk", 7, True, spec(image="registry.example.com/kiosk:2.0")))
