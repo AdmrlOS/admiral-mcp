@@ -16,8 +16,9 @@ BASE_VERSION_REQUIRED = "base_version_required"
 EXPORT_UNSUPPORTED = "compose_export_unsupported"
 
 UPDATE_HELD = "device_update_held"
+AGENT_ACCESS = "agent_access"
 
-CODES = (HOST_ACCESS, UNSUPPORTED_BY_AGENT, BASE_VERSION_CONFLICT, BASE_VERSION_REQUIRED, EXPORT_UNSUPPORTED, UPDATE_HELD)
+CODES = (HOST_ACCESS, UNSUPPORTED_BY_AGENT, BASE_VERSION_CONFLICT, BASE_VERSION_REQUIRED, EXPORT_UNSUPPORTED, UPDATE_HELD, AGENT_ACCESS)
 
 _MAX_LISTED = 10
 
@@ -148,6 +149,25 @@ def _update_held(body: Any) -> dict[str, Any]:
     }
 
 
+def _agent_access(data: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {"refusal": AGENT_ACCESS, "reason": data.get("reason"), "nothing_changed": True}
+    if data.get("reason") != "shared_configuration":
+        out["hint"] = (
+            "This connection may not do this on any fleet. Tell the user what you wanted to change so they can do it, or "
+            "connect the app again with more access. what_can_i_do lists what is allowed."
+        )
+        return out
+    out["fleets"] = data.get("fleets") or []
+    if data.get("hidden_fleets"):
+        out["fleets_you_cannot_view"] = data["hidden_fleets"]
+    out["hint"] = (
+        "Those fleets follow the latest version of this configuration, so saving it would change them too, and this "
+        "connection may not. Use duplicate_configuration to make a copy for the bench, edit the copy and assign it to the "
+        "bench fleet. Or ask the user to pin those fleets to a version; then this configuration can be edited."
+    )
+    return out
+
+
 def describe(body: Any) -> dict[str, Any] | None:
     """Structured, readable detail for a known refusal body, else ``None``."""
     code = error_code(body)
@@ -162,6 +182,8 @@ def describe(body: Any) -> dict[str, Any] | None:
         return _base_conflict(data)
     if code == BASE_VERSION_REQUIRED:
         return _base_required()
+    if code == AGENT_ACCESS:
+        return _agent_access(data)
     if code == UPDATE_HELD:
         return _update_held(body)
     return _export_unsupported(data)

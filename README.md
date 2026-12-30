@@ -53,6 +53,7 @@ This server uses the historical query. Live tail cannot be opened with a PAT —
 | Tool | Use |
 |---|---|
 | `list_organisations` | Pick an org when `ADMRL_ORG_ID` is unset |
+| `what_can_i_do` | This connection's access level (look, bench, full), the fleets it may change and its permissions |
 | `list_fleets` | Fleet list, optional search/tag |
 | `list_devices` | Filter by status / fleet / query / `dev_session=true` (devices held by a developer session) |
 | `find_device` | Resolve name, tag (`role=printer`), IP, UUID |

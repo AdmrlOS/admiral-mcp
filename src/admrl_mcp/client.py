@@ -1033,6 +1033,9 @@ class AdmiralClient:
     def revoke_proxy_visitor(self, name: str, user_id: str, *, org_id: str | None = None) -> Any:
         return self.delete(f"proxy/{quote(name, safe='')}/visitors/{quote(user_id, safe='')}", org_id=org_id)
 
+    def my_capabilities(self, *, org_id: str | None = None, fleet_id: str | None = None) -> Any:
+        return self.get("iam/me/capabilities", org_id=org_id, params={"scope": f"flotilla:{fleet_id}" if fleet_id else None})
+
     def get_edgewire_status(self, *, org_id: str | None = None) -> Any:
         return self.get("edgewire/status", org_id=org_id)
 

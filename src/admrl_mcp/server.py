@@ -131,6 +131,8 @@ How to answer naturally:
   fleet assignment and update policy, moving a device (wipe=true erases its data, irreversible), device overrides,
   rollouts and rollout control, network/USB/SSH/security/registry-proxy/custom-metrics policy, alert rule deletes,
   registry credential changes/deletes, secret file uploads/deletes and attestation waivers.
+- Access: a connection can be read-only, or limited to changing some fleets. Call what_can_i_do before planning changes and
+  after any refusal; do not look for another tool that does the refused change.
 - Ambiguous names return candidates and change nothing. Every mutating tool reads the state back from the API and
   reports it: trust that, not the 200.
 
@@ -222,6 +224,8 @@ def _err(exc: Exception) -> str:
         elif exc.status == 409:
             out["conflict"] = True
             out["hint"] = "The resource changed or already exists. Re-read it and retry."
+        if refusals.error_code(exc.body) == refusals.AGENT_ACCESS:
+            out.pop("hint", None)
         # Named refusals (host access, agent support, stale base version) say who refused, why and how to retry.
         out.update(refusals.describe(exc.body) or {})
         proxy = refusals.proxy_error(exc.body)
@@ -354,6 +358,59 @@ def list_organisations() -> str:
                 "default": get_client().settings.org_id,
             }
         )
+    except Exception as exc:
+        return _err(exc)
+
+
+_ACCESS_MEANING = {
+    "look": "Read-only: can look at everything its user can, and change nothing.",
+    "bench": (
+        "Build on bench: can look at everything its user can. On the fleets listed under `fleets` only, it can assign "
+        "configurations, run rollouts (OS updates included), reboot, restart workloads, test memory and roll back. It can create, "
+        "edit and duplicate configurations, except to save one that a fleet outside the list follows as latest. Nothing can be "
+        "deleted, and fleet settings, network, security, secrets, proxies and people cannot be changed."
+    ),
+    "full": "Full access: can do everything its user can.",
+}
+_MORE_ACCESS = (
+    "To change this, the user connects the app again and picks another access level or other fleets. "
+    "No tool can raise it."
+)
+
+
+@mcp.tool(
+    description=(
+        "What this connection may do: its access level (look, bench or full), the fleets it may change, when it expires, and the "
+        "permissions held in the organisation or, with fleet, on one fleet. Call it before planning changes and after any refusal."
+    ),
+    annotations=_READ_ONLY,
+)
+def what_can_i_do(fleet: str | None = None, organization_id: str | None = None) -> str:
+    try:
+        client = get_client()
+        org_id = DeviceResolver(client).resolve_org(organization_id)
+        at = _find_fleet(client, org_id, fleet) if fleet else None
+        data = client.my_capabilities(org_id=org_id, fleet_id=at["id"] if at else None) or {}
+        connection = data.get("connection") or {}
+        access = connection.get("access")
+        out: dict[str, Any] = {"access": access or ("unknown" if _hosted_mode else "user")}
+        if access:
+            out["means"] = _ACCESS_MEANING.get(access, "")
+        elif _hosted_mode:
+            out["means"] = "This Admiral server does not report access levels. A refused change says what is missing."
+        else:
+            out["means"] = "Acts as its user, with the user's own permissions."
+        if access == "bench":
+            out["fleets"] = connection.get("fleets") or []
+        if connection.get("expires_at"):
+            out["expires_at"] = connection["expires_at"]
+        out["permissions"] = {
+            "scope": {"fleet": at.get("name"), "id": at["id"]} if at else "organisation",
+            "held": data.get("capabilities") or [],
+        }
+        if access in ("look", "bench"):
+            out["more_access"] = _MORE_ACCESS
+        return _dumps(out)
     except Exception as exc:
         return _err(exc)
 
