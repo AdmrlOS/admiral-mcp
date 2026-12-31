@@ -31,10 +31,12 @@ import json
 import logging
 import os
 import re
+import ssl
 import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -546,21 +548,81 @@ def create_app(config: HostedConfig | None = None) -> Any:
     return BearerMiddleware(app, config)
 
 
-def main() -> None:
+CERTIFICATE_RELOAD_SECONDS = 60
+
+
+async def _reload_certificate(context: ssl.SSLContext, cert_file: str, key_file: str) -> None:
+    """Read the files again for as long as the server runs, so that a renewal needs no restart."""
+    while True:
+        await anyio.sleep(CERTIFICATE_RELOAD_SECONDS)
+        try:
+            # Tried on a context of its own first: a pair that does not fit would spoil the one in use.
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert_file, key_file)
+            context.load_cert_chain(cert_file, key_file)
+        except OSError as error:  # ssl.SSLError is one
+            log.warning("TLS certificate not read again; the last one stays in use: %s", error)
+
+
+async def _serve(app: Any, host: str, port: int, env: Mapping[str, str]) -> None:
+    """Serve on the plain port, and with ``TLS_CERT_FILE`` and ``TLS_KEY_FILE`` also on ``TLS_PORT`` (8443).
+
+    ``TLS_ONLY=true`` closes the plain port.
+    """
     import uvicorn
 
+    cert_file, key_file, only = env.get("TLS_CERT_FILE", ""), env.get("TLS_KEY_FILE", ""), env.get("TLS_ONLY") == "true"
+    if bool(cert_file) != bool(key_file) or (only and not cert_file):
+        raise SystemExit("TLS_CERT_FILE and TLS_KEY_FILE go together, and TLS_ONLY needs them")
+
+    def server_on(port: int, **settings: Any) -> uvicorn.Server:
+        return uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host=host,
+                port=port,
+                proxy_headers=True,
+                forwarded_allow_ips=env.get("FORWARDED_ALLOW_IPS", "*"),
+                log_config=None,
+                access_log=False,
+                **settings,
+            )
+        )
+
+    secure = None
+    if cert_file:
+        # With a plain server beside it, that one starts and stops the app.
+        secure = server_on(
+            int(env.get("TLS_PORT", "8443")),
+            ssl_certfile=cert_file,
+            ssl_keyfile=key_file,
+            lifespan="on" if only else "off",
+        )
+        secure.config.load()
+        assert secure.config.ssl is not None
+        secure.config.ssl.minimum_version = ssl.TLSVersion.TLSv1_3
+
+    async with anyio.create_task_group() as background:
+        if secure and secure.config.ssl:
+            background.start_soon(_reload_certificate, secure.config.ssl, cert_file, key_file)
+        async with anyio.create_task_group() as servers:
+            if not only:
+                plain = server_on(port)
+                servers.start_soon(plain.serve)
+                while not plain.started:
+                    if plain.should_exit:
+                        raise SystemExit(3)
+                    await anyio.sleep(0.01)
+            if secure:
+                # It takes the signals from here on, and hands them to the plain server when it has stopped.
+                await secure.serve()
+        background.cancel_scope.cancel()
+
+
+def main() -> None:
     configure_logging()
     host = os.environ.get("ADMRL_MCP_HOST", "0.0.0.0")  # noqa: S104 - container entrypoint
     port = int(os.environ.get("ADMRL_MCP_PORT", "8080"))
-    uvicorn.run(
-        create_app(),
-        host=host,
-        port=port,
-        proxy_headers=True,
-        forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "*"),
-        log_config=None,
-        access_log=False,
-    )
+    anyio.run(_serve, create_app(), host, port, os.environ)
 
 
 if __name__ == "__main__":

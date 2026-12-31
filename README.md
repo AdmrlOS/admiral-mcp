@@ -225,6 +225,8 @@ bearer; a backend 401 during a tool call is returned the same way so the client 
 | `ADMRL_MCP_MAX_BODY_BYTES` | `1048576` | request body limit (413 above) |
 | `ADMRL_MCP_MAX_THREADS` | `64` | worker threads for sync tools |
 | `ADMRL_MCP_HOST` / `ADMRL_MCP_PORT` | `0.0.0.0` / `8080` | bind address |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | unset | PEM files; also serve with TLS 1.3 on `TLS_PORT` (`8443`). A renewed certificate is read within a minute |
+| `TLS_ONLY` | `false` | `true` closes the plain port |
 | `ADMRL_MCP_LOG_LEVEL` | `INFO` | JSON logs on stderr; tokens are never logged |
 
 Organisation: tools take `organization_id` as before; when omitted no `X-Organization-ID` is sent and the

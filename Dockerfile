@@ -23,7 +23,7 @@ RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin admr
 COPY --from=build --chown=root:root /app/.venv /app/.venv
 USER 10001:10001
 WORKDIR /tmp
-EXPOSE 8080
+EXPOSE 8080 8443
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"]
 ENTRYPOINT ["admrl-mcp-http"]

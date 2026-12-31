@@ -17,9 +17,13 @@ jobs:
           enable-cache: true
       - run: uv sync --frozen --extra dev
       - run: uv run pytest -q
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
   image:
     needs: test
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -46,6 +50,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
       - name: Build (and push outside PRs)
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -54,3 +59,29 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # A job of its own, so that no build step ever has the key.
+  sign:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: image-signing
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign the image and its provenance
+        env:
+          TAGS: ${{ needs.image.outputs.tags }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          IMAGE_SIGNING_KEY: ${{ secrets.IMAGE_SIGNING_KEY }}
+          IMAGE_SIGNING_KEY_ID: ${{ vars.IMAGE_SIGNING_KEY_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGES=$(jq -nc --arg tags "$TAGS" --arg digest "$DIGEST" '[{refs: ($tags | split("\n") | map(select(. != ""))), digest: $digest}]')
+          export IMAGES
+          python3 scripts/sign_images.py
