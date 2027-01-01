@@ -1,4 +1,4 @@
-"""Image signing (sign_images.py, provenance.py) against a registry double, with a key made here. Needs OpenSSL 3."""
+"""Image signing (sign_images.py, provenance.py) against a registry double, with a key made here. Needs OpenSSL 3.5."""
 import base64
 import hashlib
 import http.server
@@ -19,9 +19,9 @@ REF = 'ghcr.io/admrlos/admiral:staging-health'
 BUILDER = ('AdmrlOS/admiral', 'ci.yaml', 'refs/heads/staging')
 
 
-def make_key():
-    pem = subprocess.run(['openssl', 'genpkey', '-algorithm', 'ED25519'], check=True, capture_output=True).stdout
-    return pem.decode(), subprocess.run(['openssl', 'pkey', '-pubout', '-outform', 'DER'], input=pem, check=True, capture_output=True).stdout[-32:]
+def make_key(algorithm='ML-DSA-87'):
+    pem = subprocess.run(['openssl', 'genpkey', '-algorithm', algorithm], check=True, capture_output=True).stdout
+    return pem.decode(), subprocess.run(['openssl', 'pkey', '-pubout', '-outform', 'DER'], input=pem, check=True, capture_output=True).stdout[-2592:]
 
 
 class RegistryDouble(http.server.BaseHTTPRequestHandler):
@@ -80,7 +80,7 @@ class SignTests(unittest.TestCase):
         return self.store[manifest['layers'][0]['digest']]
 
     def verify(self, data, name=REF, digest=DIGEST[7:], key=None, builder=BUILDER):
-        return provenance.verify(data, lambda kid, msg, sig: kid == 'test-1' and sign_images.ed25519_valid(key or self.public, msg, sig), (name, digest), *builder)
+        return provenance.verify(data, lambda kid, msg, sig: kid == 'test-1' and sign_images.mldsa87_valid(key or self.public, msg, sig), (name, digest), *builder)
 
     def test_a_signed_image_verifies_and_names_its_source(self):
         self.run_main()
@@ -113,7 +113,7 @@ class SignTests(unittest.TestCase):
         bad = {'image not in the registry': dict(IMAGES=json.dumps([{'refs': [REF], 'digest': 'sha256:' + 'b' * 64}])),
                'no digest': dict(IMAGES=json.dumps([{'refs': [REF], 'digest': 'staging'}])), 'no images': dict(IMAGES='[]'),
                'another registry': dict(IMAGES=json.dumps([{'refs': ['evil.io/a/b:c'], 'digest': DIGEST}])),
-               'no key': dict(IMAGE_SIGNING_KEY=''), 'no key id': dict(IMAGE_SIGNING_KEY_ID=''),
+               'no key': dict(IMAGE_SIGNING_KEY=''), 'an Ed25519 key': dict(IMAGE_SIGNING_KEY=make_key('ED25519')[0]), 'no key id': dict(IMAGE_SIGNING_KEY_ID=''),
                'workflow of another ref': dict(GITHUB_REF='refs/heads/main')}
         for name, env in bad.items():
             with self.subTest(name), self.assertRaises((ValueError, OSError)):

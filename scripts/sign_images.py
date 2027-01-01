@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Signs the images a CI run pushed (the sign job of .github/workflows/ci.yaml).
 
-For each image it makes the provenance statement of this run (provenance.py), signs it with the Ed25519 key of the
+For each image it makes the provenance statement of this run (provenance.py), signs it with the ML-DSA-87 key of the
 image-signing environment and stores the envelope in the registry under the tag sha256-<digest>.att, where cosign keeps
 attestations too. The statement names the image's digest, so its signature is the signature of the image.
 
     IMAGES                JSON [{"refs": ["ghcr.io/owner/name:tag"], "digest": "sha256:..."}]
-    IMAGE_SIGNING_KEY     Ed25519 private key, PEM; it reaches openssl on standard input only
+    IMAGE_SIGNING_KEY     ML-DSA-87 private key, PEM; it reaches openssl on standard input only
     IMAGE_SIGNING_KEY_ID  the key's id where the signatures are checked
     GITHUB_TOKEN, GITHUB_ACTOR and the GITHUB_* variables of the job
+
+Needs OpenSSL 3.5.
 """
 import base64
 import datetime
@@ -25,7 +27,7 @@ import urllib.request
 import provenance
 
 REF = re.compile(r'(ghcr\.io)/([a-z0-9._/-]+):([A-Za-z0-9_][A-Za-z0-9._-]{0,127})')
-ED25519_SPKI_PREFIX = bytes.fromhex('302a300506032b6570032100')
+MLDSA87_SPKI_PREFIX = bytes.fromhex('30820a32300b0609608648016503040313' '03820a2100')
 OCI_MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
 ACCEPT = ', '.join(('application/vnd.oci.image.index.v1+json', OCI_MANIFEST, 'application/vnd.docker.distribution.manifest.list.v2+json',
                     'application/vnd.docker.distribution.manifest.v2+json'))
@@ -35,13 +37,13 @@ def sha256(data):
     return 'sha256:' + hashlib.sha256(data).hexdigest()
 
 
-def ed25519_valid(public, message, signature):
-    """True when signature is the Ed25519 signature of message under the raw public key."""
-    if len(public) != 32 or len(signature) != 64:
+def mldsa87_valid(public, message, signature):
+    """True when signature is the ML-DSA-87 signature of message under the raw public key. Needs OpenSSL 3.5."""
+    if len(public) != 2592 or len(signature) != 4627:
         return False
     with tempfile.TemporaryDirectory() as work:
         key, msg, sig = (Path(work) / name for name in ('key', 'msg', 'sig'))
-        key.write_bytes(ED25519_SPKI_PREFIX + public)
+        key.write_bytes(MLDSA87_SPKI_PREFIX + public)
         msg.write_bytes(message)
         sig.write_bytes(signature)
         return subprocess.run(['openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER', '-inkey', str(key), '-in', str(msg),
@@ -49,7 +51,7 @@ def ed25519_valid(public, message, signature):
 
 
 def sign(message, pem, kid):
-    """The tagged list with one Ed25519 signature, checked against the key's public half."""
+    """The tagged list with one ML-DSA-87 signature, checked against the key's public half."""
     if 'PRIVATE KEY' not in pem or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', kid):
         raise ValueError('IMAGE_SIGNING_KEY (PEM) and IMAGE_SIGNING_KEY_ID are required')
     key = pem.strip().encode() + b'\n'
@@ -59,9 +61,9 @@ def sign(message, pem, kid):
         sig = subprocess.run(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', '/dev/stdin', '-in', msg.name], input=key, check=True,
                              stdout=subprocess.PIPE).stdout
     der = subprocess.run(['openssl', 'pkey', '-pubout', '-outform', 'DER'], input=key, check=True, stdout=subprocess.PIPE).stdout
-    if not der.startswith(ED25519_SPKI_PREFIX) or not ed25519_valid(der[len(ED25519_SPKI_PREFIX):], message, sig):
-        raise ValueError('the image signing key is not an Ed25519 key')
-    return [{'alg': 'Ed25519', 'kid': kid, 'sig': base64.b64encode(sig).decode()}]
+    if not der.startswith(MLDSA87_SPKI_PREFIX) or not mldsa87_valid(der[len(MLDSA87_SPKI_PREFIX):], message, sig):
+        raise ValueError('the image signing key is not an ML-DSA-87 key')
+    return [{'alg': 'ML-DSA-87', 'kid': kid, 'sig': base64.b64encode(sig).decode()}]
 
 
 class Registry:
