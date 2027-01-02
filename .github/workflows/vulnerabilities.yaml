@@ -1,0 +1,27 @@
+name: Vulnerabilities
+
+# Known vulnerabilities in the dependencies. The weekly run finds those published after the last push; GitHub runs a
+# schedule only once this file is on the default branch.
+on:
+  push:
+    branches: [main, staging]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "55 16 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'staging' || '' }} # what the next release is built from
+          persist-credentials: false
+      - name: Grype on the locked versions
+        run: bash scripts/ci-image-scan.sh uv.lock

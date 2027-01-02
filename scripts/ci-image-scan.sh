@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Scans an image archive (docker save format) with Grype, before the image is pushed. A critical vulnerability that has a
-# fix fails the run. An exception goes in .grype.yaml, which Grype reads by itself, with a reason.
+# Scans an image archive (docker save format) before it is pushed, or a lock file, with Grype. A critical vulnerability that
+# has a fix fails the run, and for a lock file a high one too. An exception goes in .grype.yaml, which Grype reads by itself, with a reason.
 #
-#   scripts/ci-image-scan.sh IMAGE.tar
+#   scripts/ci-image-scan.sh IMAGE.tar | uv.lock
 #
 # Set GRYPE to use an installed one.
 set -euo pipefail
-archive=$1
+case $1 in
+  *.tar) source=docker-archive:$1 severity=critical ;;
+  *) source=file:$1 severity=high ;;
+esac
 VERSION=0.122.1
 SHA256=f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
 work=$(mktemp -d)
@@ -21,7 +24,7 @@ if [ -z "${GRYPE:-}" ]; then
 fi
 export GRYPE_CHECK_FOR_APP_UPDATE=false GRYPE_DB_CACHE_DIR="${GRYPE_DB_CACHE_DIR:-$work/db}"
 "$GRYPE" db update -q
-"$GRYPE" "docker-archive:$archive" --only-fixed --fail-on critical -q || {
-  echo '::error::a critical vulnerability has a fix (or the scan failed); nothing was pushed' >&2
+"$GRYPE" "$source" --only-fixed --fail-on "$severity" -q || {
+  echo "::error::a $severity or worse vulnerability has a fix (or the scan failed)" >&2
   exit 1
 }
