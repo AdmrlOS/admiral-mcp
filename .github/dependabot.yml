@@ -1,0 +1,23 @@
+# Update pull requests, reviewed and merged by hand. GitHub reads this file from the default branch only.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: staging
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7 # a hijacked release is usually withdrawn within days
+    groups:
+      github-actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    target-branch: staging
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7 # a hijacked release is usually withdrawn within days
+    groups:
+      docker:
+        patterns: ["*"]

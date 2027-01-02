@@ -10,10 +10,21 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0 # the secret scan reads the whole history
+          persist-credentials: false
+      - name: Actions, images and tools are pinned
+        run: sh .github/check-pins.sh
+      - name: Secrets in the history
+        run: sh .github/check-secrets.sh
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: 0.14.0 # the Dockerfile's
+          checksum: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
           enable-cache: true
       - run: uv sync --frozen --extra dev
       - run: uv run pytest -q
@@ -29,18 +40,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Image tags and labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.IMAGE_NAME }}
           # branch -> :main, tag v1.2.3 -> :v1.2.3 (+ :1.2, :latest on tags), every push -> :sha-<short>
@@ -49,9 +60,20 @@ jobs:
             type=ref,event=tag
             type=semver,pattern={{major}}.{{minor}}
             type=sha
+      # The push below takes the same layers from this builder's cache. An archive holds one image, so no attestations here.
+      - name: Build the image for the scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          provenance: false
+          cache-from: type=gha
+      - name: Critical vulnerabilities that have a fix
+        run: bash scripts/ci-image-scan.sh "$RUNNER_TEMP/image.tar"
+
       - name: Build (and push outside PRs)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
